@@ -1,10 +1,47 @@
-.venv/
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Secrets & local config
 .env
-data/
+*.pem
+*.key
+
+# Runtime data
 *.db
 *.db-wal
 *.db-shm
+.omnidesk/
+.omnidesk_trash/
+logs/
+*.log
+
+# Models & media
+models/
+*.onnx
+*.gguf
+*.wav
+*.ogg
+
+# Frontend
+node_modules/
+frontend/dist/
+frontend/src-tauri/target/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
