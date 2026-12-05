@@ -1,0 +1,93 @@
+# Route order = failover order. BYOK routes are used only when Pro is enabled (or pinned).
+# Model IDs use litellm's "<provider>/<model>" form. Verify them against each provider's
+# current model list before first use.
+
+[[roles.planner]]
+name = "gemini-3.8-flash"
+model = "gemini/gemini-3.8-flash"
+provider = "gemini"
+
+[[roles.planner]]
+name = "gemini-4-hydrogen"
+model = "gemini/gemini-4-hydrogen"
+provider = "gemini"
+
+[[roles.planner]]
+name = "groq-llama"
+model = "groq/llama-3.3-70b-versatile"
+provider = "groq"
+
+[[roles.planner]]
+name = "openrouter-free"
+model = "openrouter/meta-llama/llama-3.3-70b-instruct:free"
+provider = "openrouter"
+supports_prefill = true
+
+[[roles.planner]]
+name = "ollama-qwen"
+model = "ollama_chat/qwen3.5:4b"
+provider = "ollama"
+api_base = "http://localhost:11434"
+supports_prefill = true
+think_tags = true
+timeout_s = 120
+
+[[roles.planner]]
+name = "byok-claude"
+model = "anthropic/claude-sonnet-5-5"
+provider = "anthropic"
+tier = "byok"
+
+[[roles.planner]]
+name = "byok-gemini-pro"
+model = "gemini/gemini-4-hydrogen"
+provider = "gemini"
+tier = "byok"
+
+[[roles.planner]]
+name = "byok-openai"
+model = "openai/gpt-5"
+provider = "openai"
+tier = "byok"
+
+[[roles.router]]
+name = "gemini-3.5-flash-lite"
+model = "gemini/gemini-3.5-flash-lite"
+provider = "gemini"
+timeout_s = 20
+
+[[roles.router]]
+name = "groq-fast"
+model = "groq/llama-3.1-8b-instant"
+provider = "groq"
+timeout_s = 20
+
+[[roles.router]]
+name = "ollama-qwen"
+model = "ollama_chat/qwen3.5:4b"
+provider = "ollama"
+api_base = "http://localhost:11434"
+supports_prefill = true
+think_tags = true
+
+[[roles.vision]]
+name = "gemini-3.8-flash"
+model = "gemini/gemini-3.8-flash"
+provider = "gemini"
+
+[[roles.vision]]
+name = "openrouter-vision-free"
+model = "openrouter/qwen/qwen2.5-vl-72b-instruct:free"
+provider = "openrouter"
+
+[[roles.compactor]]
+name = "gemini-3.5-flash-lite"
+model = "gemini/gemini-3.5-flash-lite"
+provider = "gemini"
+
+[[roles.compactor]]
+name = "ollama-qwen"
+model = "ollama_chat/qwen3.5:4b"
+provider = "ollama"
+api_base = "http://localhost:11434"
+think_tags = true

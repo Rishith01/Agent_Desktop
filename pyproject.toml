@@ -11,6 +11,8 @@ dependencies = [
     "pydantic>=2.7,<3",
     "pydantic-settings>=2.3,<3",
     "aiosqlite>=0.20",
+    "litellm>=1.50",
+    "keyring>=25",
 ]
 
 [project.optional-dependencies]
