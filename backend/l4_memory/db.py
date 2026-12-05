@@ -61,6 +61,24 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "CREATE INDEX idx_usage_session ON usage_ledger(session_id)",
         ),
     ),
+    (
+        2,
+        (
+            """
+            CREATE TABLE dead_letters (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id    TEXT NOT NULL,
+                event_type  TEXT NOT NULL,
+                subscriber  TEXT NOT NULL,
+                error_type  TEXT NOT NULL,
+                error       TEXT NOT NULL,
+                event_json  TEXT NOT NULL,
+                created_at  TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX idx_dead_letters_created ON dead_letters(created_at)",
+        ),
+    ),
 )
 
 
@@ -287,6 +305,25 @@ class Database:
                     usage.ttft_ms,
                     usage.cost_usd,
                     int(usage.is_byok),
+                    utc_now().isoformat(),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    async def record_dead_letter(
+        self, event: AgentEvent, *, subscriber: str, error_type: str, error: str
+    ) -> int:
+        async with self.write() as conn:
+            cursor = await conn.execute(
+                "INSERT INTO dead_letters(event_id, event_type, subscriber, error_type, error, "
+                "event_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event.id,
+                    event.type.value,
+                    subscriber,
+                    error_type,
+                    error,
+                    event.model_dump_json(),
                     utc_now().isoformat(),
                 ),
             )
