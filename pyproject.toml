@@ -13,6 +13,8 @@ dependencies = [
     "aiosqlite>=0.20",
     "litellm>=1.50",
     "keyring>=25",
+    "fastmcp>=4.2,<5",
+    "playwright>=1.48",
 ]
 
 [project.optional-dependencies]
@@ -42,3 +44,6 @@ select = ["E", "F", "W", "I", "UP", "B", "ASYNC", "SIM", "RUF"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["backend"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ASYNC110", "ASYNC240"]
