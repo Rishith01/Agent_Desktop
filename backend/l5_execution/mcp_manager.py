@@ -301,6 +301,6 @@ def build_default_manager(
     manager = MCPManager(state=state, gate=gate, bus=bus, profiles=profiles)
     manager.register("files", build_files_server(FilesTools(workspace, undo=undo)))
     manager.register("shell", build_shell_server(ShellTools(workspace, state=state)))
-    browser = BrowserTools(workspace, headless=headless)
+    browser = BrowserTools(workspace, undo=undo, headless=headless)
     manager.register("browser", build_browser_server(browser), on_close=browser.close)
     return manager

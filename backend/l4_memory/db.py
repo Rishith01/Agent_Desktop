@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -166,7 +166,7 @@ class Database:
         return self._writer
 
     @asynccontextmanager
-    async def write(self) -> AsyncIterator[aiosqlite.Connection]:
+    async def write(self) -> AsyncGenerator[aiosqlite.Connection, None]:
         conn = self._require_writer()
         async with self._write_lock:
             await conn.execute("BEGIN IMMEDIATE")
@@ -178,7 +178,7 @@ class Database:
             await conn.execute("COMMIT")
 
     @asynccontextmanager
-    async def read(self) -> AsyncIterator[aiosqlite.Connection]:
+    async def read(self) -> AsyncGenerator[aiosqlite.Connection, None]:
         self._require_writer()
         conn = await self._readers.get()
         try:

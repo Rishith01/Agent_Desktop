@@ -3,25 +3,32 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
-from urllib.request import url2pathname
+from uuid import uuid4
 
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 
 from backend.core.sandbox import SandboxViolation
 from backend.core.schemas import RiskTier
-from backend.l5_execution.common import tier_meta, workspace_path
+from backend.l5_execution.common import action_id_from, relative, tier_meta, workspace_path
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, BrowserContext, Page, Playwright
+
+    from backend.l6_verification.undo_staging import UndoStaging
 
 logger = logging.getLogger(__name__)
 
 READ_ONLY = {"readOnlyHint": True}
 ALLOWED_SCHEMES = frozenset({"http", "https", "file", "about"})
+DOWNLOAD_SCHEMES = frozenset({"http", "https"})
+BLOCKED_EXTENSIONS = frozenset(
+    {".exe", ".bat", ".cmd", ".ps1", ".msi", ".dll", ".scr", ".vbs", ".com", ".pif", ".hta"}
+)
 _FALLBACK_EXECUTABLES = ("msedge", "chrome", "google-chrome", "chromium", "chromium-browser")
 
 _QUERY_JS = """
@@ -48,18 +55,24 @@ class BrowserTools:
         self,
         root: str | Path,
         *,
+        undo: UndoStaging | None = None,
         headless: bool = True,
         channel: str | None = None,
         executable_path: str | None = None,
         timeout_ms: int = 10_000,
         max_text_chars: int = 20_000,
+        max_download_bytes: int = 50 * 1024 * 1024,
+        download_timeout_ms: int = 120_000,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
+        self.undo = undo
         self.headless = headless
         self.channel = channel
         self.executable_path = executable_path
         self.timeout_ms = timeout_ms
         self.max_text_chars = max_text_chars
+        self.max_download_bytes = max_download_bytes
+        self.download_timeout_ms = download_timeout_ms
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
@@ -78,7 +91,9 @@ class BrowserTools:
         if scheme == "about" and url.strip().lower() != "about:blank":
             raise SandboxViolation("only about:blank is allowed")
         if scheme == "file":
-            local = url2pathname(unquote(parsed.path))
+            local = unquote(parsed.path)
+            if len(local) >= 3 and local[0] == "/" and local[2] == ":":
+                local = local[1:]
             if parsed.netloc and parsed.netloc.lower() != "localhost":
                 local = f"//{parsed.netloc}{local}"
             workspace_path(self.root, local)
@@ -155,6 +170,76 @@ class BrowserTools:
             "width": viewport.get("width"),
             "height": viewport.get("height"),
         }
+
+    async def download_file(
+        self,
+        url: str,
+        dest: str,
+        *,
+        overwrite: bool = True,
+        action_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_url = self.check_url(url)
+        if urlparse(target_url).scheme.lower() not in DOWNLOAD_SCHEMES:
+            raise SandboxViolation("download_file only allows http and https URLs")
+        target = workspace_path(self.root, dest)
+        suffix = Path(target.name.rstrip(". ")).suffix.lower()
+        if suffix in BLOCKED_EXTENSIONS:
+            raise SandboxViolation(f"file extension not allowed: {suffix}")
+        if target.is_dir():
+            raise IsADirectoryError(f"is a directory: {dest}")
+        if target.exists() and not overwrite:
+            raise FileExistsError(f"file exists: {dest}")
+
+        page = await self.page()
+        response = await page.request.get(target_url, timeout=self.download_timeout_ms)
+        try:
+            if not response.ok:
+                raise RuntimeError(f"download failed: HTTP {response.status}")
+            self.check_url(response.url)
+            content_length = response.headers.get("content-length")
+            if (
+                content_length
+                and content_length.isdigit()
+                and int(content_length) > self.max_download_bytes
+            ):
+                raise ValueError(f"file exceeds {self.max_download_bytes} bytes")
+            data = await response.body()
+            if len(data) > self.max_download_bytes:
+                raise ValueError(f"file exceeds {self.max_download_bytes} bytes")
+            final_url = response.url
+            content_type = response.headers.get("content-type", "")
+        finally:
+            await response.dispose()
+
+        await asyncio.to_thread(self._save_download, target, data, action_id)
+        return {
+            "url": final_url,
+            "path": relative(self.root, target),
+            "bytes": len(data),
+            "content_type": content_type,
+        }
+
+    def _save_download(self, target: Path, data: bytes, action_id: str | None) -> None:
+        self._stage_creation(target, "download_file", action_id)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.omnidesk-{uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _stage_creation(self, target: Path, operation: str, action_id: str | None) -> None:
+        if self.undo is None:
+            return
+        if target.exists():
+            self.undo.stage(target, operation=operation, action_id=action_id)
+            return
+        topmost = target
+        while not topmost.parent.exists() and topmost.parent != self.root:
+            topmost = topmost.parent
+        self.undo.stage(topmost, operation=operation, action_id=action_id)
 
     async def _location(self, page: Page) -> dict[str, Any]:
         try:
@@ -246,5 +331,17 @@ def build_browser_server(tools: BrowserTools) -> FastMCP:
     async def press(selector: str, key: str) -> dict[str, Any]:
         """Press a key (e.g. 'Enter') while an element is focused."""
         return await tools.press(selector, key)
+
+    @mcp.tool(name="download_file", meta=tier_meta(RiskTier.STANDARD))
+    async def download_file(
+        url: str,
+        dest: str,
+        overwrite: bool = True,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Download an http/https file (e.g. PDF, CSV, image) into the workspace."""
+        return await tools.download_file(
+            url, dest, overwrite=overwrite, action_id=action_id_from(ctx)
+        )
 
     return mcp
