@@ -15,6 +15,10 @@ dependencies = [
     "keyring>=25",
     "fastmcp>=4.2,<5",
     "playwright>=1.48",
+    "mss>=9",
+    "Pillow>=10",
+    "pyautogui>=0.9.54; sys_platform == 'win32'",
+    "uiautomation>=2.0.20; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

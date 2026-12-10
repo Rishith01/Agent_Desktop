@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -23,14 +24,22 @@ from backend.core.schemas import (
     ToolResult,
 )
 from backend.core.state import HaltedError
+from backend.l2_perception.grounding import HybridLocator
+from backend.l2_perception.screen_capture import MssBackend, ScreenCapture
+from backend.l2_perception.uia_tree import UIATree, WindowsUIABackend
+from backend.l2_perception.vision_grounder import VisionGrounder
 from backend.l5_execution.common import ACTION_META_KEY, TIER_META_KEY
 from backend.l5_execution.mcp_browser import BrowserTools, build_browser_server
+from backend.l5_execution.mcp_desktop import DesktopTools, PyAutoGUIBackend, build_desktop_server
 from backend.l5_execution.mcp_files import FilesTools, build_files_server
 from backend.l5_execution.mcp_shell import ShellTools, build_shell_server
+from backend.l6_verification.loop_detector import LoopDetector
+from backend.l6_verification.state_verifier import StateVerifier
 
 if TYPE_CHECKING:
     from backend.core.bus import EventBus
     from backend.core.state import AgentState
+    from backend.l3_reasoning.gateway import ModelGateway
     from backend.l6_verification.permission_gate import PermissionGate
     from backend.l6_verification.undo_staging import UndoStaging
 
@@ -296,6 +305,8 @@ def build_default_manager(
     root: str | Path | None = None,
     headless: bool = True,
     profiles: Mapping[ExecutionMode, Collection[str]] | None = None,
+    desktop: bool | None = None,
+    gateway: ModelGateway | None = None,
 ) -> MCPManager:
     workspace = Path(root) if root is not None else state.workspace_root
     manager = MCPManager(state=state, gate=gate, bus=bus, profiles=profiles)
@@ -303,4 +314,21 @@ def build_default_manager(
     manager.register("shell", build_shell_server(ShellTools(workspace, state=state)))
     browser = BrowserTools(workspace, undo=undo, headless=headless)
     manager.register("browser", build_browser_server(browser), on_close=browser.close)
+    if desktop if desktop is not None else sys.platform == "win32":
+        manager.register("desktop", build_desktop_server(_windows_desktop(state, bus, gateway)))
     return manager
+
+
+def _windows_desktop(
+    state: AgentState, bus: EventBus | None, gateway: ModelGateway | None
+) -> DesktopTools:
+    capture = ScreenCapture(MssBackend())
+    uia = UIATree(WindowsUIABackend())
+    grounder = VisionGrounder(gateway) if gateway is not None else None
+    return DesktopTools(
+        locator=HybridLocator(capture=capture, uia=uia, grounder=grounder),
+        input_backend=PyAutoGUIBackend(),
+        verifier=StateVerifier(capture=capture, uia=uia, bus=bus),
+        loop=LoopDetector(bus=bus),
+        state=state,
+    )
