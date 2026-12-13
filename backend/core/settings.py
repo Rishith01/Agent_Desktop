@@ -30,6 +30,35 @@ class Settings(BaseSettings):
     embedder: Literal["auto", "ollama", "hash"] = "auto"
     ollama_base_url: str = "http://localhost:11434"
     embed_model: str = "nomic-embed-text"
+    whisper_model: str = "base"
+    whisper_language: str | None = None
+    whisper_threads: int = Field(default=0, ge=0)
+    whisper_beam_size: int = Field(default=1, ge=1, le=10)
+    whisper_vocabulary: str = ""
+    dictation_model: str | None = None
+    stt_backend: Literal["cloud", "local"] = "cloud"
+    cloud_stt_model: str = "whisper-large-v3-turbo"
+    stt_hedge_s: float = Field(default=0.5, ge=0)
+    stt_deadline_s: float = Field(default=1.5, gt=0)
+    dictation_beam_size: int = Field(default=5, ge=1, le=10)
+    tts_voice: str = "af_heart"
+    piper_voice: str = "en_US-lessac-medium"
+    wake_word: str = "hey_jarvis"
+    wake_threshold: float = Field(default=0.5, gt=0, lt=1)
+    follow_up_s: float = Field(default=4.0, ge=0)
+    dictation_hotkey: str = "ctrl+alt+space"
+    duck_factor: float = Field(default=0.2, ge=0, le=1)
+
+    @field_validator("whisper_language", "dictation_model", mode="before")
+    @classmethod
+    def _blank_is_auto(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @property
+    def models_dir(self) -> Path:
+        return self.data_dir / "models"
 
     @field_validator("workspace_root", "data_dir")
     @classmethod

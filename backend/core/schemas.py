@@ -73,6 +73,9 @@ class EventType(StrEnum):
     CHECKPOINT_SAVED = "checkpoint_saved"
     ERROR = "error"
     EMERGENCY_HALT = "emergency_halt"
+    VOICE_STATE = "voice_state"
+    BARGE_IN = "barge_in"
+    DICTATION = "dictation"
 
 
 class ToolCall(StrictModel):

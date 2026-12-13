@@ -24,10 +24,18 @@ def _short(value: Any, limit: int = 140) -> str:
 
 
 class Console:
-    def __init__(self, runtime: Runtime, *, auto_approve: bool, show_thoughts: bool) -> None:
+    def __init__(
+        self,
+        runtime: Runtime,
+        *,
+        auto_approve: bool,
+        show_thoughts: bool,
+        voice: bool = False,
+    ) -> None:
         self.rt = runtime
         self.auto_approve = auto_approve
         self.show_thoughts = show_thoughts
+        self.voice = voice
         self._in_thought = False
         self._prompt_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -68,6 +76,16 @@ class Console:
             self.write(f"   $ daily budget reached (${p['spent_usd']:.4f}); paid models skipped")
         elif kind is EventType.EMERGENCY_HALT:
             self.write(f"## EMERGENCY HALT ({p['reason']})")
+        elif not self.voice:
+            return
+        elif kind is EventType.VOICE_STATE:
+            self.write(f"[{p['state']}]")
+        elif kind is EventType.USER_INPUT and p.get("via") == "voice":
+            self.write(f"you: {p['text']}")
+        elif kind is EventType.ASSISTANT_MESSAGE:
+            self.write(f"agent: {p['text']}")
+        elif kind is EventType.BARGE_IN:
+            self.write("   (interrupted)")
 
     def on_permission(self, event: AgentEvent) -> None:
         task = asyncio.get_running_loop().create_task(self._ask(event))
@@ -148,6 +166,267 @@ async def cmd_run(args: argparse.Namespace, settings: Settings, gateway: Any) ->
                 "(or groq / openrouter), or start Ollama for the local fallback."
             )
         return EXIT_CODES[result.status]
+
+
+async def cmd_voice(args: argparse.Namespace, settings: Settings, gateway: Any) -> int:
+    from backend.l1_io.audio import AudioHub, MicrophoneSource, SoundDeviceSink
+    from backend.l1_io.voice_loop import VoiceAssistant
+    from backend.l1_io.voice_stack import VoiceSetupError, build_voice, close_stt, prepare_stt
+
+    print("Loading voice models...")
+    try:
+        parts = await asyncio.to_thread(build_voice, settings, wake_word=not args.no_wake)
+    except VoiceSetupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    await prepare_stt(parts.stt, warm_local=False)
+    print(f"Speech-to-text: {_stt_label(parts.stt)}")
+    mode = ExecutionMode(args.mode) if args.mode else None
+    async with open_runtime(
+        settings,
+        gateway=gateway,
+        mode=mode,
+        desktop=False if args.no_desktop else None,
+        headless=not args.headful,
+        hotkey=not args.no_hotkey,
+    ) as rt:
+        console = Console(rt, auto_approve=args.yes, show_thoughts=False, voice=True)
+        console.attach()
+
+        async def respond(text: str) -> str:
+            result = await rt.orchestrator.run(text)
+            if result.status == "completed":
+                return result.text
+            return f"Sorry, that {result.status}. {result.error or ''}".strip()
+
+        hub = AudioHub()
+        sink = SoundDeviceSink()
+        assistant = VoiceAssistant(
+            hub=hub,
+            vad=parts.vad,
+            stt=parts.stt,
+            tts=parts.tts,
+            sink=sink,
+            responder=respond,
+            wake=parts.wake,
+            ducker=parts.ducker,
+            bus=rt.bus,
+            state=rt.state,
+            follow_up_s=settings.follow_up_s,
+            session_id=rt.state.session_id,
+        )
+        wake = settings.wake_word.replace("_", " ")
+        console.write(
+            f"Voice ready. Say '{wake}' and then your request." if parts.wake else "Listening."
+        )
+        console.write("Speak over the reply to interrupt it. Ctrl+Alt+Esc stops everything.")
+        mic = asyncio.get_running_loop().create_task(MicrophoneSource().run(hub))
+        try:
+            await assistant.run()
+        finally:
+            mic.cancel()
+            sink.close()
+            parts.close()
+            await close_stt(parts.stt)
+    return 0
+
+
+def _stt_label(stt: Any) -> str:
+    cloud = getattr(stt, "cloud", None)
+    if cloud is None:
+        return "local Whisper only (add a Groq key for better accuracy)"
+    return f"Groq {cloud.model}, falling back to local Whisper"
+
+
+async def cmd_dictate(args: argparse.Namespace, settings: Settings) -> int:
+    if sys.platform != "win32":
+        print("dictation needs Windows", file=sys.stderr)
+        return 1
+    from backend.l1_io.audio import AudioHub, MicrophoneSource
+    from backend.l1_io.dictation import ClipboardPaster, PushToTalk, SmartDictation, parse_combo
+    from backend.l1_io.voice_stack import build_stt, close_stt, prepare_stt
+
+    print("Loading speech-to-text...")
+    stt = await asyncio.to_thread(build_stt, settings, dictation=True)
+    await prepare_stt(stt)
+    print(f"Speech-to-text: {_stt_label(stt)}")
+    hub = AudioHub(preroll_s=0.5)
+    dictation = SmartDictation(hub=hub, stt=stt, paster=ClipboardPaster())
+    loop = asyncio.get_running_loop()
+    lock = asyncio.Lock()
+    tasks: set[asyncio.Task[None]] = set()
+
+    async def begin() -> None:
+        async with lock:
+            await dictation.start()
+
+    async def finish() -> None:
+        async with lock:
+            result = await dictation.stop()
+        if result is not None:
+            print(f"[{result.app or 'app'}] {result.text}")
+
+    def schedule(fn: Any) -> None:
+        task = loop.create_task(fn())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    combo = parse_combo(args.hotkey or settings.dictation_hotkey)
+    ptt = PushToTalk(combo, on_press=lambda: schedule(begin), on_release=lambda: schedule(finish))
+    mic = loop.create_task(MicrophoneSource().run(hub))
+    ptt.start(loop)
+    print(f"Hold {'+'.join(sorted(combo))} and speak; release to paste. Ctrl+C to quit.")
+    try:
+        await mic
+    finally:
+        ptt.stop()
+        await close_stt(stt)
+    return 0
+
+
+def cmd_voice_setup(args: argparse.Namespace, settings: Settings) -> int:
+    from backend.l1_io.models import VoicePaths, ensure_models
+    from backend.l1_io.stt import FasterWhisperSTT
+
+    paths = VoicePaths(settings.models_dir)
+    shown: dict[str, int] = {}
+
+    def progress(name: str, done: int, total: int | None) -> None:
+        step = int(done * 10 / total) if total else done // (50 << 20)
+        if shown.get(name) != step:
+            shown[name] = step
+            size = f"{done / 1e6:.0f}/{total / 1e6:.0f} MB" if total else f"{done / 1e6:.0f} MB"
+            print(f"  {name}: {size}")
+
+    print(f"Voice models folder: {paths.root}")
+    fetched = ensure_models(
+        paths, piper_voice=None if args.no_piper else settings.piper_voice, progress=progress
+    )
+    print(f"Downloaded {len(fetched)} file(s); others were already present.")
+    print(f"Fetching Whisper '{settings.whisper_model}' (first time only)...")
+    FasterWhisperSTT(settings.whisper_model, download_root=paths.whisper).close()
+    print("Voice is ready. Try: python -m backend.cli voice")
+    return 0
+
+
+async def cmd_voice_bench(args: argparse.Namespace, settings: Settings) -> int:
+    import os
+    import platform
+    import statistics
+    import time
+
+    import numpy as np
+
+    from backend.l1_io.audio import SAMPLE_RATE, resample
+    from backend.l1_io.models import VoicePaths
+    from backend.l1_io.stt import FasterWhisperSTT
+    from backend.l1_io.tts import KokoroTTS
+
+    paths = VoicePaths(settings.models_dir)
+    if not paths.kokoro_model.exists():
+        print("run `python -m backend.cli voice-setup` first", file=sys.stderr)
+        return 1
+    print(f"CPU: {platform.processor() or platform.machine()} | logical cores: {os.cpu_count()}")
+    tts = KokoroTTS(paths.kokoro_model, paths.kokoro_voices, voice=settings.tts_voice)
+    tts.warm()
+    hotwords = settings.whisper_vocabulary.strip() or None
+
+    def timed(fn: Any, runs: int = 3) -> float:
+        samples = []
+        for _ in range(runs):
+            start = time.perf_counter()
+            fn()
+            samples.append(time.perf_counter() - start)
+        return statistics.median(samples)
+
+    first = timed(lambda: tts._synth("Sure,"))
+    print(f"Kokoro first chunk ('Sure,'): {first * 1000:.0f} ms")
+    if args.mic:
+        import sounddevice as sd
+
+        print(f"Recording {args.mic:g} s from your microphone. Speak now...")
+        recorded = sd.rec(int(args.mic * SAMPLE_RATE), samplerate=SAMPLE_RATE, channels=1)
+        sd.wait()
+        clip = recorded[:, 0].astype(np.float32)
+        print("Recorded. Transcribing with each model...")
+    else:
+        speech, rate = tts._synth("Create a note called groceries and remind me tomorrow.")
+        clip = resample(speech, rate, SAMPLE_RATE)
+    print(f"Test clip: {len(clip) / SAMPLE_RATE:.1f} s of audio")
+    await _bench_cloud(settings, clip, first)
+    best: tuple[float, str, int] | None = None
+    for model in [m.strip() for m in args.models.split(",") if m.strip()]:
+        for threads in [int(t) for t in args.threads.split(",") if t.strip()]:
+            stt = FasterWhisperSTT(
+                model,
+                download_root=paths.whisper,
+                language="en",
+                cpu_threads=threads,
+                beam_size=args.beam,
+                hotwords=hotwords,
+            )
+            stt._transcribe_sync(np.zeros(SAMPLE_RATE // 2, dtype=np.float32))
+            text = stt._transcribe_sync(clip).text
+            cost = timed(lambda s=stt: s._transcribe_sync(clip))
+            stt.close()
+            fits = cost + first < 1.2
+            label = "auto" if threads == 0 else str(threads)
+            print(
+                f"Whisper {model:<9} threads={label:<4} {cost * 1000:6.0f} ms  "
+                f"[{'ok' if fits else 'too slow'}]  heard: {text!r}"
+            )
+            if fits and (
+                best is None or (_model_rank(model), -cost) > (_model_rank(best[1]), -best[0])
+            ):
+                best = (cost, model, threads)
+    tts.close()
+    if best is None:
+        print("Nothing fits 1.2 s; use the fastest line above and expect a slower reply.")
+    else:
+        print("Best fit (largest model that fits 1.2 s), put in your .env:")
+        print(f"  OMNIDESK_WHISPER_MODEL={best[1]}")
+        print(f"  OMNIDESK_WHISPER_THREADS={best[2]}")
+        print("  OMNIDESK_WHISPER_LANGUAGE=en")
+    return 0
+
+
+async def _bench_cloud(settings: Settings, clip: Any, first: float) -> None:
+    import statistics
+    import time
+
+    from backend.l1_io.stt import CloudSTTError, GroqSTT
+    from backend.l3_reasoning.key_vault import KeyVault
+
+    key = KeyVault().get("groq")
+    if key is None:
+        print("Groq cloud: skipped (no key; add one with `python -m backend.cli key set groq`)")
+        return
+    cloud = GroqSTT(key.get_secret_value(), model=settings.cloud_stt_model, language="en")
+    try:
+        await cloud.warm()
+        times = []
+        text = ""
+        for _ in range(3):
+            start = time.perf_counter()
+            text = (await cloud.transcribe(clip)).text
+            times.append(time.perf_counter() - start)
+        cost = statistics.median(times)
+        fits = "ok" if cost + first < 1.2 else "over 1.2 s"
+        print(
+            f"Groq {settings.cloud_stt_model:<22} {cost * 1000:6.0f} ms  "
+            f"(best {min(times) * 1000:.0f}, worst {max(times) * 1000:.0f})  [{fits}]  "
+            f"heard: {text!r}"
+        )
+    except CloudSTTError as exc:
+        print(f"Groq cloud: failed ({exc})")
+    finally:
+        await cloud.aclose()
+
+
+def _model_rank(model: str) -> int:
+    order = ["tiny", "base", "small", "medium", "large"]
+    family = model.split(".")[0].split("-")[0]
+    return order.index(family) if family in order else -1
 
 
 async def _latest_interrupted(rt: Runtime) -> str | None:
@@ -290,6 +569,25 @@ def build_parser() -> argparse.ArgumentParser:
     key.add_argument("action", choices=["set", "delete", "list"])
     key.add_argument("provider", nargs="?")
 
+    voice = sub.add_parser("voice", help="talk to the agent (wake word, barge-in, follow-ups)")
+    voice.add_argument("--no-wake", action="store_true", help="listen without a wake word")
+    agent_flags(voice)
+    dictate = sub.add_parser("dictate", help="push-to-talk dictation into any app (Windows)")
+    dictate.add_argument("--hotkey", help="e.g. ctrl+alt+space (default from settings)")
+    bench = sub.add_parser("voice-bench", help="time Whisper and Kokoro on this PC")
+    bench.add_argument("--models", default="tiny.en,base.en")
+    bench.add_argument("--threads", default="0,2,4,6", help="CPU thread counts to try")
+    bench.add_argument(
+        "--mic",
+        type=float,
+        default=0,
+        metavar="SECONDS",
+        help="record your own voice instead of a synthetic clip",
+    )
+    bench.add_argument("--beam", type=int, default=1, help="beam size (5 = more accurate)")
+    setup = sub.add_parser("voice-setup", help="download the voice models")
+    setup.add_argument("--no-piper", action="store_true", help="skip the Piper fallback voice")
+
     record = sub.add_parser("record", help="record a demonstration as a skill (Windows)")
     record.add_argument("goal", help='goal text containing the values you type, e.g. "..."')
     record.add_argument("--no-hotkey", action="store_true")
@@ -305,19 +603,40 @@ async def _dispatch(args: argparse.Namespace, settings: Settings, gateway: Any) 
         return await cmd_skills(args, settings)
     if args.command == "record":
         return await cmd_record(args, settings, gateway)
+    if args.command == "voice":
+        return await cmd_voice(args, settings, gateway)
+    if args.command == "dictate":
+        return await cmd_dictate(args, settings)
+    if args.command == "voice-setup":
+        return cmd_voice_setup(args, settings)
+    if args.command == "voice-bench":
+        return await cmd_voice_bench(args, settings)
     return cmd_key(args)
 
 
 def main(argv: Sequence[str] | None = None, *, gateway: Any = None) -> int:
     args = build_parser().parse_args(argv)
     settings = Settings()
-    agent_command = args.command in {"run", "resume", "record"}
+    agent_command = args.command in {
+        "run",
+        "resume",
+        "record",
+        "voice",
+        "dictate",
+        "voice-bench",
+        "voice-setup",
+    }
     level = logging.WARNING if agent_command else settings.log_level.upper()
     logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")
     try:
         return asyncio.run(_dispatch(args, settings, gateway))
     except KeyboardInterrupt:
-        print("\nStopped. Resume later with: python -m backend.cli resume", file=sys.stderr)
+        hint = (
+            " Resume later with: python -m backend.cli resume"
+            if args.command in {"run", "resume", "voice"}
+            else ""
+        )
+        print(f"\nStopped.{hint}", file=sys.stderr)
         return 130
 
 

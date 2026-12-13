@@ -73,9 +73,14 @@ class PyAutoGUIBackend:
         self._gui.click(x=x, y=y, clicks=clicks, interval=0.08, button=button)
 
     def type_text(self, text: str) -> None:
-        if not text.isascii():
-            raise ValueError("typing non-ASCII text is not supported yet")
-        self._gui.write(text, interval=self._interval)
+        if text.isascii():
+            self._gui.write(text, interval=self._interval)
+            return
+        if sys.platform != "win32":
+            raise ValueError("typing non-ASCII text needs Windows clipboard paste")
+        from backend.core.winutil import paste_text
+
+        paste_text(text)
 
     def hotkey(self, keys: Sequence[str]) -> None:
         unknown = [k for k in keys if k not in self._gui.KEYBOARD_KEYS]
