@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -77,6 +77,72 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             )
             """,
             "CREATE INDEX idx_dead_letters_created ON dead_letters(created_at)",
+        ),
+    ),
+    (
+        3,
+        (
+            """
+            CREATE TABLE runs (
+                id            TEXT PRIMARY KEY,
+                session_id    TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+                goal          TEXT NOT NULL,
+                status        TEXT NOT NULL,
+                plan_source   TEXT NOT NULL DEFAULT 'planner',
+                skill_id      TEXT,
+                last_step     INTEGER NOT NULL DEFAULT 0,
+                context_json  TEXT NOT NULL,
+                result_text   TEXT,
+                error         TEXT,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX idx_runs_status ON runs(status)",
+            """
+            CREATE TABLE checkpoints (
+                run_id         TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                step           INTEGER NOT NULL CHECK (step >= 1),
+                call_id        TEXT NOT NULL,
+                tool_name      TEXT NOT NULL,
+                arguments      TEXT NOT NULL,
+                status         TEXT NOT NULL,
+                result_json    TEXT,
+                messages_json  TEXT,
+                created_at     TEXT NOT NULL,
+                updated_at     TEXT NOT NULL,
+                PRIMARY KEY (run_id, step)
+            )
+            """,
+            """
+            CREATE TABLE thought_revisions (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                stream_id      TEXT NOT NULL,
+                session_id     TEXT,
+                revision       INTEGER NOT NULL,
+                cut_offset     INTEGER NOT NULL,
+                kept_prefix    TEXT NOT NULL,
+                steering_text  TEXT NOT NULL,
+                strategy       TEXT NOT NULL,
+                created_at     TEXT NOT NULL,
+                UNIQUE (stream_id, revision)
+            )
+            """,
+            """
+            CREATE TABLE skills (
+                id             TEXT PRIMARY KEY,
+                goal_template  TEXT NOT NULL,
+                slots_json     TEXT NOT NULL,
+                steps_json     TEXT NOT NULL,
+                source         TEXT NOT NULL,
+                uses           INTEGER NOT NULL DEFAULT 0,
+                failures       INTEGER NOT NULL DEFAULT 0,
+                enabled        INTEGER NOT NULL DEFAULT 1,
+                created_at     TEXT NOT NULL,
+                updated_at     TEXT NOT NULL
+            )
+            """,
+            "CREATE UNIQUE INDEX idx_skills_template ON skills(goal_template)",
         ),
     ),
 )
@@ -166,7 +232,7 @@ class Database:
         return self._writer
 
     @asynccontextmanager
-    async def write(self) -> AsyncGenerator[aiosqlite.Connection, None]:
+    async def write(self) -> AsyncIterator[aiosqlite.Connection]:
         conn = self._require_writer()
         async with self._write_lock:
             await conn.execute("BEGIN IMMEDIATE")
@@ -178,7 +244,7 @@ class Database:
             await conn.execute("COMMIT")
 
     @asynccontextmanager
-    async def read(self) -> AsyncGenerator[aiosqlite.Connection, None]:
+    async def read(self) -> AsyncIterator[aiosqlite.Connection]:
         self._require_writer()
         conn = await self._readers.get()
         try:

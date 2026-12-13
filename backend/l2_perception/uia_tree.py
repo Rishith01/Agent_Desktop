@@ -46,6 +46,7 @@ class UIElement:
     offscreen: bool = False
     value: str | None = None
     depth: int = 0
+    is_password: bool = False
 
     @property
     def interactive(self) -> bool:
@@ -112,6 +113,8 @@ def diff_snapshots(before: UISnapshot, after: UISnapshot) -> dict[str, int]:
 class UIABackend(Protocol):
     async def snapshot(self, max_depth: int, max_elements: int) -> UISnapshot: ...
 
+    async def element_at(self, x: int, y: int) -> UIElement | None: ...
+
 
 class WindowsUIABackend:
     def __init__(self) -> None:
@@ -134,8 +137,18 @@ class WindowsUIABackend:
             self._executor, self._snapshot_sync, max_depth, max_elements
         )
 
+    async def element_at(self, x: int, y: int) -> UIElement | None:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, self._element_at_sync, x, y)
+
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def _element_at_sync(self, x: int, y: int) -> UIElement | None:
+        import uiautomation as auto
+
+        control = auto.ControlFromPoint(x, y)
+        return self._convert(auto, control, 0) if control is not None else None
 
     def _snapshot_sync(self, max_depth: int, max_elements: int) -> UISnapshot:
         import uiautomation as auto
@@ -177,6 +190,7 @@ class WindowsUIABackend:
                 offscreen=bool(_safe(lambda: control.IsOffscreen, False)),
                 value=value,
                 depth=depth,
+                is_password=bool(_safe(lambda: control.IsPassword, False)),
             )
         except Exception:
             return None
@@ -208,6 +222,16 @@ class UIATree:
             return await self._backend.snapshot(max_depth, max_elements)
         except Exception as exc:
             logger.warning("UI Automation snapshot failed (%s)", type(exc).__name__)
+            return None
+
+    async def element_at(self, x: int, y: int) -> UIElement | None:
+        backend = self._backend
+        if backend is None or not hasattr(backend, "element_at"):
+            return None
+        try:
+            return await backend.element_at(x, y)
+        except Exception as exc:
+            logger.warning("UI Automation element_at failed (%s)", type(exc).__name__)
             return None
 
     async def find(
