@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     follow_up_s: float = Field(default=4.0, ge=0)
     dictation_hotkey: str = "ctrl+alt+space"
     duck_factor: float = Field(default=0.2, ge=0, le=1)
+    telegram_allowed_users: str = ""
+    remote_ws_host: str = "127.0.0.1"
+    remote_ws_port: int = Field(default=8766, ge=1, le=65535)
+    remote_voice_replies: bool = True
+    remote_screenshot_proofs: bool = True
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8765, ge=1, le=65535)
 
@@ -57,6 +62,12 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @property
+    def telegram_allowlist(self) -> list[str]:
+        return [
+            u.strip() for u in self.telegram_allowed_users.replace(";", ",").split(",") if u.strip()
+        ]
 
     @property
     def models_dir(self) -> Path:

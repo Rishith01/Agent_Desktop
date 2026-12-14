@@ -15,6 +15,8 @@ from backend.core.settings import Settings
 from backend.l3_reasoning.key_vault import PROVIDER_ENV, KeyVault
 from backend.runtime import Runtime, open_runtime
 
+logger = logging.getLogger(__name__)
+
 EXIT_CODES = {"completed": 0, "failed": 1, "halted": 2}
 
 
@@ -40,9 +42,12 @@ class Console:
         self._prompt_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
 
-    def attach(self) -> None:
+    def attach(self, *, ask: bool = True) -> None:
         self.rt.bus.subscribe(self.on_event, name="cli.printer")
-        self.rt.bus.subscribe(self.on_permission, EventType.PERMISSION_REQUESTED, name="cli.ask")
+        if ask:
+            self.rt.bus.subscribe(
+                self.on_permission, EventType.PERMISSION_REQUESTED, name="cli.ask"
+            )
 
     def write(self, text: str = "") -> None:
         if self._in_thought:
@@ -252,11 +257,172 @@ async def cmd_serve(args: argparse.Namespace, settings: Settings, gateway: Any) 
             server.app, host=settings.api_host, port=settings.api_port, log_level="warning"
         )
         web = uvicorn.Server(config)
+        bridge = None if args.no_telegram else await _app_telegram(rt, settings, server)
         async with server:
             print(f"OmniDesk backend on http://{settings.api_host}:{settings.api_port}")
             print("Open the OmniDesk app, or stop with Ctrl+C.")
-            await web.serve()
+            try:
+                if bridge is not None:
+                    await bridge.start()
+                    print("Telegram remote control is on.")
+                await web.serve()
+            finally:
+                if bridge is not None:
+                    await bridge.stop()
+                    if bridge.stt is not None:
+                        from backend.l1_io.voice_stack import close_stt
+
+                        await close_stt(bridge.stt)
     return 0
+
+
+async def _app_telegram(rt: Runtime, settings: Settings, server: Any) -> Any:
+    from backend.l1_io.channels import ChannelBridge, SenderAllowlist
+    from backend.l1_io.telegram_adapter import TelegramAdapter
+
+    token = KeyVault().get("telegram")
+    if token is None or not settings.telegram_allowlist:
+        return None
+    stt, tts = await _remote_voice(settings)
+
+    async def run_task(text: str, msg: Any) -> str:
+        return await server.respond(text)
+
+    bridge = ChannelBridge(
+        allowlist=SenderAllowlist({"telegram": settings.telegram_allowlist}),
+        runner=run_task,
+        gate=rt.gate,
+        state=rt.state,
+        bus=rt.bus,
+        stt=stt,
+        tts=tts,
+        screenshot=_screenshot_proof if settings.remote_screenshot_proofs else None,
+    )
+    bridge.add(TelegramAdapter(token.get_secret_value()))
+    return bridge
+
+
+async def cmd_remote(args: argparse.Namespace, settings: Settings, gateway: Any) -> int:
+    from backend.l1_io.channels import ChannelBridge, SenderAllowlist
+
+    vault = KeyVault()
+    telegram_token = None if args.no_telegram else vault.get("telegram")
+    if not args.no_telegram and telegram_token is None:
+        print(
+            "No Telegram bot token. Create a bot with @BotFather, then run\n"
+            "  python -m backend.cli key set telegram\n"
+            "or start with --no-telegram --ws to use only the WebSocket gateway.",
+            file=sys.stderr,
+        )
+        return 1
+    if telegram_token is not None and not settings.telegram_allowlist:
+        print(
+            "OMNIDESK_TELEGRAM_ALLOWED_USERS is empty, so every Telegram message will be dropped.\n"
+            "Message the bot once; the console shows your user id to add to .env.",
+            file=sys.stderr,
+        )
+    if telegram_token is None and not args.ws:
+        print("Nothing to start: enable Telegram or pass --ws.", file=sys.stderr)
+        return 1
+
+    stt, tts = await _remote_voice(settings)
+    mode = ExecutionMode(args.mode) if args.mode else None
+    async with open_runtime(
+        settings,
+        gateway=gateway,
+        mode=mode,
+        desktop=False if args.no_desktop else None,
+        headless=not args.headful,
+        hotkey=not args.no_hotkey,
+        session_title="remote",
+    ) as rt:
+        console = Console(rt, auto_approve=False, show_thoughts=False, voice=True)
+        console.attach(ask=False)
+
+        async def run_task(text: str, msg: Any) -> str:
+            console.write(f"{msg.channel} {msg.sender_name or msg.sender_id}: {text}")
+            result = await rt.orchestrator.run(text)
+            if result.status == "completed":
+                return result.text
+            return f"That {result.status}. {result.error or ''}".strip()
+
+        bridge = ChannelBridge(
+            allowlist=SenderAllowlist({"telegram": settings.telegram_allowlist}),
+            runner=run_task,
+            gate=rt.gate,
+            state=rt.state,
+            bus=rt.bus,
+            stt=stt,
+            tts=tts,
+            screenshot=_screenshot_proof if settings.remote_screenshot_proofs else None,
+        )
+        if telegram_token is not None:
+            from backend.l1_io.telegram_adapter import TelegramAdapter
+
+            bridge.add(TelegramAdapter(telegram_token.get_secret_value()))
+        if args.ws:
+            from backend.l1_io.ws_gateway import CustomWSGateway
+
+            token = _ws_token(vault)
+            bridge.add(
+                CustomWSGateway(token, host=settings.remote_ws_host, port=settings.remote_ws_port)
+            )
+            console.write(
+                f"WebSocket gateway: ws://{settings.remote_ws_host}:{settings.remote_ws_port}/ws "
+                "(send 'Authorization: Bearer <token>')"
+            )
+        try:
+            async with bridge:
+                console.write(f"Remote control on: {', '.join(bridge.adapters)}. Ctrl+C to quit.")
+                await asyncio.Event().wait()
+        finally:
+            if stt is not None:
+                from backend.l1_io.voice_stack import close_stt
+
+                await close_stt(stt)
+    return 0
+
+
+async def _remote_voice(settings: Settings) -> tuple[Any, Any]:
+    from backend.l1_io.voice_stack import build_stt
+
+    try:
+        stt = await asyncio.to_thread(build_stt, settings)
+    except Exception as exc:
+        logger.warning("voice notes disabled: %s", exc)
+        stt = None
+    tts = None
+    if settings.remote_voice_replies:
+        from backend.l1_io.models import VoicePaths
+        from backend.l1_io.voice_stack import build_tts
+
+        try:
+            tts = await asyncio.to_thread(build_tts, settings, VoicePaths(settings.models_dir))
+        except Exception as exc:
+            logger.warning("spoken replies disabled (run voice-setup to enable): %s", exc)
+    return stt, tts
+
+
+async def _screenshot_proof() -> bytes | None:
+    from backend.l2_perception.screen_capture import ScreenCapture
+
+    frame = await ScreenCapture().agrab()
+    return await asyncio.to_thread(frame.to_png, 1280)
+
+
+def _ws_token(vault: Any) -> str:
+    import secrets
+
+    existing = vault.get("omnidesk-ws")
+    if existing is not None:
+        return existing.get_secret_value()
+    token = secrets.token_urlsafe(32)
+    try:
+        vault.set("omnidesk-ws", token)
+        print(f"New WebSocket token (saved to the keyring): {token}")
+    except Exception:
+        print(f"New WebSocket token for this session only (keyring unavailable): {token}")
+    return token
 
 
 def _stt_label(stt: Any) -> str:
@@ -603,7 +769,14 @@ def build_parser() -> argparse.ArgumentParser:
     dictate = sub.add_parser("dictate", help="push-to-talk dictation into any app (Windows)")
     dictate.add_argument("--hotkey", help="e.g. ctrl+alt+space (default from settings)")
     serve = sub.add_parser("serve", help="run the backend for the desktop app")
+    serve.add_argument(
+        "--no-telegram", action="store_true", help="do not start the Telegram bot with the app"
+    )
     agent_flags(serve)
+    remote = sub.add_parser("remote", help="control the agent from Telegram or a WebSocket client")
+    remote.add_argument("--no-telegram", action="store_true", help="do not start the Telegram bot")
+    remote.add_argument("--ws", action="store_true", help="start the WebSocket gateway")
+    agent_flags(remote)
     bench = sub.add_parser("voice-bench", help="time Whisper and Kokoro on this PC")
     bench.add_argument("--models", default="tiny.en,base.en")
     bench.add_argument("--threads", default="0,2,4,6", help="CPU thread counts to try")
@@ -643,6 +816,8 @@ async def _dispatch(args: argparse.Namespace, settings: Settings, gateway: Any) 
         return await cmd_voice_bench(args, settings)
     if args.command == "serve":
         return await cmd_serve(args, settings, gateway)
+    if args.command == "remote":
+        return await cmd_remote(args, settings, gateway)
     return cmd_key(args)
 
 
@@ -658,6 +833,7 @@ def main(argv: Sequence[str] | None = None, *, gateway: Any = None) -> int:
         "voice-bench",
         "voice-setup",
         "serve",
+        "remote",
     }
     level = logging.WARNING if agent_command else settings.log_level.upper()
     logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")

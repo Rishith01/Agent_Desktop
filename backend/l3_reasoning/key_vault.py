@@ -19,6 +19,8 @@ PROVIDER_ENV: dict[str, str] = {
     "openrouter": "OPENROUTER_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "telegram": "TELEGRAM_BOT_TOKEN",
+    "omnidesk-ws": "OMNIDESK_WS_TOKEN",
 }
 
 _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,63}$")
