@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     follow_up_s: float = Field(default=4.0, ge=0)
     dictation_hotkey: str = "ctrl+alt+space"
     duck_factor: float = Field(default=0.2, ge=0, le=1)
+    api_host: str = "127.0.0.1"
+    api_port: int = Field(default=8765, ge=1, le=65535)
 
     @field_validator("whisper_language", "dictation_model", mode="before")
     @classmethod

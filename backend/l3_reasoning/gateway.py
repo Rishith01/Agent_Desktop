@@ -282,6 +282,7 @@ class ModelGateway:
         self._cooldown_until: dict[str, float] = {}
         self._pins: dict[str, str] = {}
         self._pro = False
+        self._live: dict[str, ThoughtStream] = {}
 
     @classmethod
     def from_config(cls, path: str | Path, **kwargs: Any) -> ModelGateway:
@@ -312,6 +313,18 @@ class ModelGateway:
 
     def routes(self, role: str) -> list[ModelRoute]:
         return list(self._role_routes(role))
+
+    def pinned(self, role: str) -> str | None:
+        return self._pins.get(role)
+
+    def live_stream(self, stream_id: str) -> ThoughtStream | None:
+        return self._live.get(stream_id)
+
+    async def steer(self, stream_id: str, cut_offset: int, steering_text: str) -> ThoughtSteered:
+        stream = self._live.get(stream_id)
+        if stream is None:
+            raise SteeringRejectedError("that thought has already finished")
+        return await stream.steer(cut_offset, steering_text)
 
     def candidates(self, role: str, *, prefer: ModelRoute | None = None) -> list[ModelRoute]:
         pinned = self._pins.get(role)
@@ -468,6 +481,7 @@ class ThoughtStream:
 
     def start(self) -> None:
         if self._producer is None and not self._done.is_set():
+            self._gw._live[self.id] = self
             self._spawn(None)
 
     async def result(self) -> CompletionResult:
@@ -493,6 +507,7 @@ class ThoughtStream:
         )
 
     async def aclose(self) -> None:
+        self._gw._live.pop(self.id, None)
         await self._stop_producer()
         if not self._done.is_set():
             self._generation += 1

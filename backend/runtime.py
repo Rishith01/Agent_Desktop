@@ -79,6 +79,8 @@ async def open_runtime(
     headless: bool = True,
     embedder: Embedder | None = None,
     session_title: str = "cli",
+    vault: KeyVault | None = None,
+    completion_fn: Any = None,
 ) -> AsyncIterator[Runtime]:
     async with AsyncExitStack() as stack:
         db = await stack.enter_async_context(Database(settings.db_path))
@@ -96,11 +98,16 @@ async def open_runtime(
         await kill_switch.start()
         stack.push_async_callback(kill_switch.stop)
 
-        vault = KeyVault()
+        vault = vault or KeyVault()
         tracker = UsageTracker(db, daily_budget_usd=settings.daily_budget_usd, bus=bus)
         if gateway is None:
             gateway = ModelGateway.from_config(
-                settings.models_config, vault=vault, tracker=tracker, bus=bus, state=state
+                settings.models_config,
+                vault=vault,
+                tracker=tracker,
+                bus=bus,
+                state=state,
+                completion_fn=completion_fn,
             )
             warm = asyncio.get_running_loop().create_task(gateway.warmup())
             stack.push_async_callback(_cancel, warm)

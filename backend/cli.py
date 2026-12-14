@@ -231,6 +231,34 @@ async def cmd_voice(args: argparse.Namespace, settings: Settings, gateway: Any) 
     return 0
 
 
+async def cmd_serve(args: argparse.Namespace, settings: Settings, gateway: Any) -> int:
+    import uvicorn
+
+    from backend.api.server import AgentServer, capture_screen
+    from backend.api.voice import start_local_voice
+
+    mode = ExecutionMode(args.mode) if args.mode else None
+    async with open_runtime(
+        settings,
+        gateway=gateway,
+        mode=mode,
+        desktop=False if args.no_desktop else None,
+        headless=not args.headful,
+        hotkey=not args.no_hotkey,
+        session_title="app",
+    ) as rt:
+        server = AgentServer(rt, voice_factory=start_local_voice, screen=capture_screen)
+        config = uvicorn.Config(
+            server.app, host=settings.api_host, port=settings.api_port, log_level="warning"
+        )
+        web = uvicorn.Server(config)
+        async with server:
+            print(f"OmniDesk backend on http://{settings.api_host}:{settings.api_port}")
+            print("Open the OmniDesk app, or stop with Ctrl+C.")
+            await web.serve()
+    return 0
+
+
 def _stt_label(stt: Any) -> str:
     cloud = getattr(stt, "cloud", None)
     if cloud is None:
@@ -574,6 +602,8 @@ def build_parser() -> argparse.ArgumentParser:
     agent_flags(voice)
     dictate = sub.add_parser("dictate", help="push-to-talk dictation into any app (Windows)")
     dictate.add_argument("--hotkey", help="e.g. ctrl+alt+space (default from settings)")
+    serve = sub.add_parser("serve", help="run the backend for the desktop app")
+    agent_flags(serve)
     bench = sub.add_parser("voice-bench", help="time Whisper and Kokoro on this PC")
     bench.add_argument("--models", default="tiny.en,base.en")
     bench.add_argument("--threads", default="0,2,4,6", help="CPU thread counts to try")
@@ -611,6 +641,8 @@ async def _dispatch(args: argparse.Namespace, settings: Settings, gateway: Any) 
         return cmd_voice_setup(args, settings)
     if args.command == "voice-bench":
         return await cmd_voice_bench(args, settings)
+    if args.command == "serve":
+        return await cmd_serve(args, settings, gateway)
     return cmd_key(args)
 
 
@@ -625,6 +657,7 @@ def main(argv: Sequence[str] | None = None, *, gateway: Any = None) -> int:
         "dictate",
         "voice-bench",
         "voice-setup",
+        "serve",
     }
     level = logging.WARNING if agent_command else settings.log_level.upper()
     logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")
@@ -641,4 +674,7 @@ def main(argv: Sequence[str] | None = None, *, gateway: Any = None) -> int:
 
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
+    load_dotenv(".env", override=False)
     sys.exit(main())

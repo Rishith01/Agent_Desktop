@@ -126,7 +126,8 @@ class FilesTools:
             os.replace(tmp, target)
         finally:
             tmp.unlink(missing_ok=True)
-        return {"path": relative(self.root, target), "bytes": len(data)}
+        verified = target.read_bytes() == data
+        return {"path": relative(self.root, target), "bytes": len(data), "verified": verified}
 
     def append(self, path: str, content: str, *, action_id: str | None = None) -> dict[str, Any]:
         target = self.path(path)
@@ -190,7 +191,12 @@ class FilesTools:
             shutil.rmtree(target)
         else:
             target.unlink()
-        return {"path": relative(self.root, target), "deleted": True, "undo_id": entry.id}
+        return {
+            "path": relative(self.root, target),
+            "deleted": True,
+            "undo_id": entry.id,
+            "verified": not target.exists(),
+        }
 
     def _stage_creation(self, target: Path, operation: str, action_id: str | None) -> None:
         if target.exists():

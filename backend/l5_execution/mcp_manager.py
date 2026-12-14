@@ -225,7 +225,14 @@ class MCPManager:
         output = result.data if result.data is not None else result.structured_content
         if output is None:
             output = _text(result)
-        return ToolResult(call_id=call.id, ok=True, output=output, duration_ms=duration)
+        verified = output.get("verified") if isinstance(output, dict) else None
+        return ToolResult(
+            call_id=call.id,
+            ok=True,
+            output=output,
+            duration_ms=duration,
+            verified=verified if isinstance(verified, bool) else None,
+        )
 
     async def _load_catalog(self) -> dict[str, ToolInfo]:
         async with self._catalog_lock:

@@ -32,6 +32,10 @@ dependencies = [
     "piper-tts>=1.2",
     "openwakeword==0.4.0",
     "pycaw>=20240210; sys_platform == 'win32'",
+    "python-dotenv>=1.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "websockets>=13",
 ]
 
 [project.optional-dependencies]
