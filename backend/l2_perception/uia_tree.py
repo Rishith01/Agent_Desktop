@@ -175,7 +175,8 @@ class WindowsUIABackend:
             rect = Rect(int(r.left), int(r.top), int(r.right), int(r.bottom))
             runtime = control.GetRuntimeId() or []
             value = None
-            pattern = control.GetPattern(auto.PatternId.ValuePattern)
+            is_password = bool(_safe(lambda: control.IsPassword, False))
+            pattern = None if is_password else control.GetPattern(auto.PatternId.ValuePattern)
             if pattern is not None:
                 value = _safe(lambda: str(pattern.Value)[:500], None)
             return UIElement(
@@ -190,7 +191,7 @@ class WindowsUIABackend:
                 offscreen=bool(_safe(lambda: control.IsOffscreen, False)),
                 value=value,
                 depth=depth,
-                is_password=bool(_safe(lambda: control.IsPassword, False)),
+                is_password=is_password,
             )
         except Exception:
             return None
