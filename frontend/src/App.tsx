@@ -100,6 +100,9 @@ export default function App({ socketFactory }: { socketFactory?: SocketFactory }
           setViewRun(null);
           setCleared(state.items.length);
         }}
+        onRunDeleted={(id) => {
+          if (id === null || id === viewRun?.id) setViewRun(null);
+        }}
       />
       <main className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-12 shrink-0 items-center gap-2 border-b border-line/60 px-4">

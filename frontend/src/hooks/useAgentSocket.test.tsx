@@ -25,7 +25,7 @@ describe("useAgentSocket", () => {
       c.approve("call1", true);
       c.steer("s1", 4, "go left");
       c.setMode("autonomous");
-      c.setModel("groq-llama");
+      c.setModel("groq-gpt-oss");
       c.setModel(null, true);
       c.setVoice(true);
       c.halt();
@@ -36,7 +36,7 @@ describe("useAgentSocket", () => {
       { type: "approval", call_id: "call1", approved: true },
       { type: "steer", stream_id: "s1", cut_offset: 4, text: "go left" },
       { type: "mode", mode: "autonomous" },
-      { type: "model", route: "groq-llama" },
+      { type: "model", route: "groq-gpt-oss" },
       { type: "model", route: null, pro: true },
       { type: "voice", enabled: true },
       { type: "halt" },

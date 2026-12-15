@@ -72,6 +72,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   runs: () => request<RunSummary[]>("/api/runs"),
   run: (id: string) => request<RunDetail>(`/api/runs/${encodeURIComponent(id)}`),
+  deleteRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteFinishedRuns: () => request<{ deleted: number }>("/api/runs", { method: "DELETE" }),
   skills: () => request<SkillInfo[]>("/api/skills"),
   forgetSkill: (id: string) => request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" }),
   mcp: () => request<McpServer[]>("/api/mcp"),

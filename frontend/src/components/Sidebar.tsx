@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, History, Plug, Plus, Sparkles, Trash2, Zap } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, History, Plug, Plus, Sparkles, Trash2, X, Zap } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { api, type McpServer, type RunSummary, type SkillInfo } from "../lib/api";
 
@@ -7,6 +7,13 @@ const RUN_DOT: Record<string, string> = {
   running: "bg-auto",
   failed: "bg-danger",
   halted: "bg-manual",
+};
+
+const TOOL_LABELS: Record<string, string> = {
+  files: "Files",
+  shell: "Commands",
+  browser: "Web browser",
+  desktop: "Mouse & keyboard",
 };
 
 function Section({ title, icon, children, defaultOpen = true }: { title: string; icon: ReactNode; children: ReactNode; defaultOpen?: boolean }) {
@@ -34,17 +41,20 @@ export function Sidebar({
   selectedRun,
   onSelectRun,
   onNewChat,
+  onRunDeleted,
 }: {
   connected: boolean;
   refreshKey: number;
   selectedRun: string | null;
   onSelectRun: (id: string | null) => void;
   onNewChat: () => void;
+  onRunDeleted?: (id: string | null) => void;
 }) {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [servers, setServers] = useState<McpServer[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -70,6 +80,22 @@ export function Sidebar({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       void load();
+    }
+  };
+
+  const removeRun = async (id: string | null) => {
+    setConfirming(null);
+    try {
+      if (id) {
+        await api.deleteRun(id);
+        setRuns((all) => all.filter((r) => r.id !== id));
+      } else {
+        await api.deleteFinishedRuns();
+        setRuns((all) => all.filter((r) => r.status === "running"));
+      }
+      onRunDeleted?.(id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -104,21 +130,69 @@ export function Sidebar({
           {runs.length === 0 && <p className="px-3 py-1 text-[12px] text-faint">No runs yet.</p>}
           <ul>
             {runs.map((r) => (
-              <li key={r.id}>
+              <li
+                key={r.id}
+                className={`group flex items-center rounded-lg ${
+                  selectedRun === r.id ? "bg-card text-ink" : "text-muted hover:bg-card/60 hover:text-ink"
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => onSelectRun(selectedRun === r.id ? null : r.id)}
                   title={r.goal}
-                  className={`flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] ${
-                    selectedRun === r.id ? "bg-card text-ink" : "text-muted hover:bg-card/60 hover:text-ink"
-                  }`}
+                  className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left text-[13px]"
                 >
                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${RUN_DOT[r.status] ?? "bg-faint"}`} />
                   <span className="truncate">{r.goal}</span>
                 </button>
+                {confirming === r.id ? (
+                  <span className="flex shrink-0 items-center gap-1 pr-2">
+                    <button
+                      type="button"
+                      aria-label={`Confirm delete ${r.goal}`}
+                      onClick={() => void removeRun(r.id)}
+                      className="text-danger hover:brightness-125"
+                    >
+                      <Check size={13} />
+                    </button>
+                    <button type="button" aria-label="Cancel delete" onClick={() => setConfirming(null)} className="text-faint hover:text-ink">
+                      <X size={13} />
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label={`Delete ${r.goal}`}
+                    title="Delete this chat"
+                    onClick={() => setConfirming(r.id)}
+                    className="shrink-0 pr-2 text-faint opacity-0 hover:text-danger group-hover:opacity-100 focus:opacity-100"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                )}
               </li>
             ))}
           </ul>
+          {runs.some((r) => r.status !== "running") &&
+            (confirming === "*" ? (
+              <div className="flex items-center gap-2 px-3 py-1 text-[11px]">
+                <span className="text-danger">Delete all finished chats?</span>
+                <button type="button" onClick={() => void removeRun(null)} className="text-danger underline">
+                  Yes
+                </button>
+                <button type="button" onClick={() => setConfirming(null)} className="text-faint hover:text-ink">
+                  No
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirming("*")}
+                className="px-3 py-1 text-[11px] text-faint hover:text-danger"
+              >
+                Clear all chats
+              </button>
+            ))}
         </Section>
         <Section title="Saved skills" icon={<Zap size={12} />}>
           {skills.length === 0 && <p className="px-3 py-1 text-[12px] text-faint">Skills appear after successful runs.</p>}
@@ -145,12 +219,19 @@ export function Sidebar({
             ))}
           </ul>
         </Section>
-        <Section title="Tools (MCP)" icon={<Plug size={12} />}>
+        <Section title="Tools" icon={<Plug size={12} />}>
+          <p className="px-3 pb-1 text-[11px] leading-snug text-faint">
+            Groups of actions the AI may use. Switch one off and the AI can't see or use it.
+          </p>
           <ul>
             {servers.map((s) => (
-              <li key={s.namespace} className="flex items-center gap-2 px-3 py-1.5">
+              <li
+                key={s.namespace}
+                title={s.tools.map((t) => t.name).join(", ")}
+                className="flex items-center gap-2 px-3 py-1.5"
+              >
                 <span className="flex-1 text-[13px] text-ink">
-                  {s.namespace}
+                  {TOOL_LABELS[s.namespace] ?? s.namespace}
                   <span className="ml-1.5 text-[11px] text-faint">{s.tools.length || ""}</span>
                 </span>
                 <button
