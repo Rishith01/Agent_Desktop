@@ -4,6 +4,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ActionCardState, ChatItem, ThoughtState } from "../lib/store";
 import { ActionCard } from "./ActionCard";
+import { PlanCard } from "./PlanCard";
 import { ThinkingBlock } from "./ThinkingBlock";
 
 const NOTICE = {
@@ -80,6 +81,8 @@ export function ChatStream({
               const card = cards[item.callId];
               return card ? <ActionCard key={item.id} card={card} onDecide={onDecide} readOnly={readOnly} /> : null;
             }
+            case "plan":
+              return <PlanCard key={item.id} plan={item.plan} />;
             case "notice": {
               const n = NOTICE[item.tone];
               const Icon = n.icon;

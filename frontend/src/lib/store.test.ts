@@ -102,3 +102,37 @@ describe("agent store", () => {
     expect(state.voiceState).toBe("listening");
   });
 });
+
+describe("mic dictation state", () => {
+  it("tracks recording, levels, transcript and errors", () => {
+    let s = reducer(initialState, { type: "server", message: { type: "mic", state: "recording" } });
+    expect(s.mic.state).toBe("recording");
+    s = reducer(s, { type: "server", message: { type: "mic_level", level: 0.5 } });
+    s = reducer(s, { type: "server", message: { type: "mic_level", level: 7 } });
+    expect(s.mic.levels).toHaveLength(32);
+    expect(s.mic.levels.slice(-2)).toEqual([0.5, 1]);
+    s = reducer(s, { type: "server", message: { type: "mic", state: "transcribing" } });
+    s = reducer(s, { type: "server", message: { type: "transcript", text: "hello there" } });
+    s = reducer(s, { type: "server", message: { type: "transcript", text: "again" } });
+    expect(s.mic.transcript).toEqual({ text: "again", seq: 2 });
+    s = reducer(s, { type: "server", message: { type: "mic", state: "error", error: "no input device" } });
+    expect(s.mic).toMatchObject({ state: "error", error: "no input device" });
+    s = reducer(s, { type: "server", message: { type: "mic", state: "recording" } });
+    expect(s.mic.error).toBeNull();
+    expect(s.mic.levels.every((l) => l === 0)).toBe(true);
+  });
+});
+
+describe("plan cards", () => {
+  it("adds a card for each plan, revision and repair", () => {
+    const steps = [{ tool: "files_write", instruction: "Write the note", expect: "saved" }];
+    const s = run([
+      ev(event("user_input", { text: "note" })),
+      ev(event("plan_updated", { stage: "plan", understanding: "u", note: "", steps })),
+      ev(event("plan_updated", { stage: "repair", understanding: "u", note: "file missing", steps })),
+    ]);
+    const plans = s.items.filter((i) => i.kind === "plan");
+    expect(plans).toHaveLength(2);
+    expect(plans[1]).toMatchObject({ kind: "plan", plan: { stage: "repair", note: "file missing", steps } });
+  });
+});

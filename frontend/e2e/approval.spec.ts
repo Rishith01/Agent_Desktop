@@ -77,3 +77,59 @@ test("steer from a clicked point in a live thought", async ({ page }) => {
   await expect(page.getByText("steered 1×")).toBeVisible();
   await expect(page.getByTestId("assistant-message")).toHaveText("Steered: only the drafts folder.");
 });
+
+test("mic: live waveform while recording, transcript lands in the message box", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("connection")).toHaveText("Ready");
+  const box = page.getByRole("textbox", { name: "Message" });
+  await box.fill("please");
+  await page.getByRole("button", { name: "Dictate" }).click();
+  const wave = page.getByTestId("mic-wave");
+  await expect(wave).toBeVisible();
+  await expect
+    .poll(async () => wave.locator("span").evaluateAll((bars) => bars.filter((b) => parseFloat((b as HTMLElement).style.height) > 6).length))
+    .toBeGreaterThan(5);
+  await page.waitForTimeout(500);
+  await page.getByRole("button", { name: "Stop recording" }).click();
+  await expect(box).toHaveValue("please open my notes folder");
+  await expect(wave).toHaveCount(0);
+});
+
+test("folders: create one, drag a chat into it, delete the chat", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("connection")).toHaveText("Ready");
+  const chats = page.getByRole("region", { name: "Chats" });
+  const folders = page.getByRole("region", { name: "Folders" });
+  await expect(chats.getByText("Write an e2e note", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "New folder" }).click();
+  await page.getByRole("textbox", { name: "Folder name" }).fill("Notes");
+  await page.keyboard.press("Enter");
+  await expect(folders.getByText("Notes")).toBeVisible();
+
+  await chats.getByText("Write an e2e note", { exact: true }).dragTo(page.getByTestId("folder-Notes"));
+  await expect(chats.getByText("Write an e2e note", { exact: true })).toHaveCount(0);
+  await expect(folders.getByText("Write an e2e note", { exact: true })).toBeVisible();
+
+  await page.reload();
+  await expect(page.getByRole("region", { name: "Folders" }).getByText("Write an e2e note", { exact: true })).toBeVisible();
+
+  const row = page.getByRole("region", { name: "Folders" }).getByText("Write an e2e note", { exact: true });
+  await row.hover();
+  await page.getByRole("button", { name: "Delete Write an e2e note" }).click();
+  await expect(page.getByText("Write an e2e note", { exact: true })).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("connection")).toHaveText("Ready");
+  await expect(page.getByText("Write an e2e note", { exact: true })).toHaveCount(0);
+});
+
+test("the plan card appears before the steps run", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("connection")).toHaveText("Ready");
+  await page.getByRole("textbox", { name: "Message" }).fill("Plan a fresh note");
+  await page.keyboard.press("Enter");
+  const plan = page.getByTestId("plan-card").last();
+  await expect(plan).toHaveAttribute("data-stage", "plan");
+  await expect(plan).toContainText("Write the note");
+  await expect(plan).toContainText("files_write");
+});

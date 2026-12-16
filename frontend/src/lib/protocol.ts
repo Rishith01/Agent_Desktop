@@ -26,7 +26,8 @@ export type EventType =
   | "emergency_halt"
   | "voice_state"
   | "barge_in"
-  | "dictation";
+  | "dictation"
+  | "plan_updated";
 
 export interface AgentEvent {
   id: string;
@@ -59,7 +60,13 @@ export interface RunInfo {
   steps?: number;
 }
 
+export const API_VERSION = 2;
+
+export type MicState = "idle" | "recording" | "transcribing" | "error";
+
 export interface Snapshot {
+  api_version?: number;
+  mic_available?: boolean;
   mode: Mode;
   halted: boolean;
   halt_reason: string | null;
@@ -90,6 +97,9 @@ export type ServerMessage =
       cut_offset?: number;
     }
   | { type: "error"; error: string }
+  | { type: "mic"; state: MicState; error?: string; seconds?: number }
+  | { type: "mic_level"; level: number }
+  | { type: "transcript"; text: string }
   | { type: "pong" };
 
 export type ClientMessage =
@@ -99,8 +109,10 @@ export type ClientMessage =
   | { type: "mode"; mode: Mode }
   | { type: "model"; route: string | null; pro?: boolean }
   | { type: "halt" }
+  | { type: "cancel" }
   | { type: "resume" }
   | { type: "voice"; enabled: boolean }
+  | { type: "record"; action: "start" | "stop" | "cancel" }
   | { type: "ping" };
 
 export const STEER_MARKER = (note: string) => `\n[steer: ${note}]\n`;

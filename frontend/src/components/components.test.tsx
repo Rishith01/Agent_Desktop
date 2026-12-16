@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ActionCardState, ThoughtState } from "../lib/store";
 import { ActionCard } from "./ActionCard";
+import { initialState } from "../lib/store";
 import { ComposerBar, type ComposerProps } from "./ComposerBar";
 import { ThinkingBlock, utf16OffsetAt } from "./ThinkingBlock";
 
@@ -100,14 +101,14 @@ describe("ComposerBar", () => {
     ],
     model: null,
     pro: false,
-    voice: { enabled: false, available: true, error: null },
-    voiceState: null,
+    mic: initialState.mic,
+    micAvailable: true,
     tokens: 12345,
     costUsd: 0.0021,
     onSend: vi.fn(() => true),
     onMode: vi.fn(),
     onModel: vi.fn(),
-    onVoice: vi.fn(),
+    onRecord: vi.fn(),
     onStop: vi.fn(),
     onResume: vi.fn(),
     ...overrides,
@@ -123,7 +124,7 @@ describe("ComposerBar", () => {
     expect(screen.getByTestId("token-meter")).toHaveTextContent("12k tok · $0.0021");
   });
 
-  it("switches mode, model and voice", async () => {
+  it("switches mode and model", async () => {
     const p = props();
     render(<ComposerBar {...p} />);
     await userEvent.click(screen.getByRole("button", { name: "Mode: Auto" }));
@@ -133,17 +134,71 @@ describe("ComposerBar", () => {
     expect(screen.getByRole("option", { name: "[BYOK Pro] byok-claude (no key)" })).toBeDisabled();
     await userEvent.selectOptions(select, "gemini-3.8-flash");
     expect(p.onModel).toHaveBeenCalledWith("gemini-3.8-flash");
-    await userEvent.click(screen.getByRole("button", { name: "Turn voice on" }));
-    expect(p.onVoice).toHaveBeenCalledWith(true);
+  });
+
+  it("records with a live waveform and drops the transcript into the box", async () => {
+    const p = props();
+    const { rerender } = render(<ComposerBar {...p} />);
+    await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "please");
+    await userEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    expect(p.onRecord).toHaveBeenCalledWith("start");
+
+    const levels = [...initialState.mic.levels.slice(2), 0.2, 1];
+    rerender(<ComposerBar {...p} mic={{ ...initialState.mic, state: "recording", levels }} />);
+    const bars = screen.getByTestId("mic-wave").children;
+    expect(bars).toHaveLength(32);
+    expect((bars[31] as HTMLElement).style.height).toBe("28px");
+    expect((bars[0] as HTMLElement).style.height).toBe("4px");
+    await userEvent.click(screen.getByRole("button", { name: "Stop recording" }));
+    expect(p.onRecord).toHaveBeenLastCalledWith("stop");
+
+    rerender(<ComposerBar {...p} mic={{ ...initialState.mic, state: "transcribing" }} />);
+    expect(screen.getByText("Transcribing…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dictate" })).toBeDisabled();
+
+    rerender(<ComposerBar {...p} mic={{ ...initialState.mic, transcript: { text: "open my notes", seq: 1 } }} />);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("please open my notes");
+    expect(p.onSend).not.toHaveBeenCalled();
+  });
+
+  it("can cancel a recording and shows mic errors", async () => {
+    const p = props();
+    const { rerender } = render(<ComposerBar {...p} mic={{ ...initialState.mic, state: "recording" }} />);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel recording" }));
+    expect(p.onRecord).toHaveBeenCalledWith("cancel");
+    rerender(<ComposerBar {...p} mic={{ ...initialState.mic, state: "error", error: "no input device" }} />);
+    expect(screen.getByRole("button", { name: "Dictate" })).toHaveAttribute("title", "Microphone: no input device");
   });
 
   it("shows stop while busy and resume when halted", async () => {
     const p = props({ busy: true, halted: true });
     render(<ComposerBar {...p} />);
-    await userEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await userEvent.click(screen.getByRole("button", { name: "Stop this task" }));
     await userEvent.click(screen.getByRole("button", { name: "Resume" }));
     expect(p.onStop).toHaveBeenCalled();
     expect(p.onResume).toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+  });
+});
+
+describe("PlanCard", () => {
+  it("lists the steps and explains repairs", async () => {
+    const { PlanCard } = await import("./PlanCard");
+    render(
+      <PlanCard
+        plan={{
+          stage: "repair",
+          understanding: "",
+          note: "expected to see 'banana'",
+          steps: [
+            { tool: "files_append", instruction: "Add banana", expect: "" },
+            { tool: "files_read", instruction: "Check it", expect: "" },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByText("Plan repaired")).toBeInTheDocument();
+    expect(screen.getByText("Because: expected to see 'banana'")).toBeInTheDocument();
+    expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["1Add bananafiles_append", "2Check itfiles_read"]);
   });
 });

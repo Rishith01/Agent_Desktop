@@ -9,6 +9,7 @@ import { IconButton } from "./components/ui";
 import { useAgentSocket, type SocketFactory } from "./hooks/useAgentSocket";
 import { api, type ModelRoute, type RunDetail } from "./lib/api";
 import { hudVisible, setHudVisible } from "./lib/hud";
+import { API_VERSION } from "./lib/protocol";
 import { runToView } from "./lib/runView";
 
 const SUGGESTIONS = [
@@ -50,7 +51,6 @@ export default function App({ socketFactory }: { socketFactory?: SocketFactory }
   const [hud, setHud] = useState(false);
   const [routes, setRoutes] = useState<ModelRoute[]>([]);
   const [viewRun, setViewRun] = useState<RunDetail | null>(null);
-  const [cleared, setCleared] = useState(0);
 
   const snap = state.snapshot;
   const connected = state.connection === "open";
@@ -77,7 +77,6 @@ export default function App({ socketFactory }: { socketFactory?: SocketFactory }
   }, []);
 
   const history = useMemo(() => (viewRun ? runToView(viewRun) : null), [viewRun]);
-  const liveItems = useMemo(() => state.items.slice(cleared), [state.items, cleared]);
 
   const toggleHud = async (visible: boolean) => {
     try {
@@ -98,10 +97,11 @@ export default function App({ socketFactory }: { socketFactory?: SocketFactory }
         onSelectRun={(id) => void selectRun(id)}
         onNewChat={() => {
           setViewRun(null);
-          setCleared(state.items.length);
+          controls.clearView();
         }}
         onRunDeleted={(id) => {
-          if (id === null || id === viewRun?.id) setViewRun(null);
+          if (id === viewRun?.id) setViewRun(null);
+          controls.forgetRun(id);
         }}
       />
       <main className="flex min-w-0 flex-1 flex-col">
@@ -137,11 +137,17 @@ export default function App({ socketFactory }: { socketFactory?: SocketFactory }
           </button>
         </header>
 
+        {snap && (snap.api_version ?? 1) < API_VERSION && (
+          <div role="alert" className="border-b border-manual/40 bg-manual/10 px-4 py-2 text-[12px] text-manual">
+            The backend is an older version. Close OmniDesk completely (and any "python -m backend.cli serve" window), then
+            open it again.
+          </div>
+        )}
         {history ? (
           <ChatStream items={history.items} cards={history.cards} thoughts={{}} readOnly />
         ) : (
           <ChatStream
-            items={liveItems}
+            items={state.items}
             cards={state.cards}
             thoughts={state.thoughts}
             onDecide={controls.approve}
@@ -158,8 +164,8 @@ export default function App({ socketFactory }: { socketFactory?: SocketFactory }
           routes={routes}
           model={snap?.model ?? null}
           pro={!!snap?.pro}
-          voice={snap?.voice ?? { enabled: false, available: false, error: null }}
-          voiceState={state.voiceState}
+          mic={state.mic}
+          micAvailable={!!snap?.mic_available}
           tokens={state.usage.tokens}
           costUsd={state.usage.costUsd}
           onSend={(text) => {
@@ -168,7 +174,7 @@ export default function App({ socketFactory }: { socketFactory?: SocketFactory }
           }}
           onMode={controls.setMode}
           onModel={(route) => controls.setModel(route)}
-          onVoice={controls.setVoice}
+          onRecord={controls.record}
           onStop={controls.halt}
           onResume={controls.resume}
         />
@@ -181,6 +187,8 @@ export default function App({ socketFactory }: { socketFactory?: SocketFactory }
         onPro={(enabled) => controls.setModel(snap?.model ?? null, enabled)}
         hudVisible={hud}
         onHud={(v) => void toggleHud(v)}
+        voice={snap?.voice ?? { enabled: false, available: false, error: null }}
+        onVoice={controls.setVoice}
       />
     </div>
   );

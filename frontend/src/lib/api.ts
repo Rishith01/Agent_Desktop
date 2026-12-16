@@ -5,6 +5,13 @@ export interface RunSummary {
   goal: string;
   status: string;
   steps: number;
+  folder_id: string | null;
+}
+
+export interface FolderInfo {
+  id: string;
+  name: string;
+  created_at: string;
 }
 
 export interface RunDetail {
@@ -73,7 +80,19 @@ export const api = {
   runs: () => request<RunSummary[]>("/api/runs"),
   run: (id: string) => request<RunDetail>(`/api/runs/${encodeURIComponent(id)}`),
   deleteRun: (id: string) => request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  deleteFinishedRuns: () => request<{ deleted: number }>("/api/runs", { method: "DELETE" }),
+  moveRun: (id: string, folderId: string | null) =>
+    request<{ id: string; folder_id: string | null }>(`/api/runs/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ folder_id: folderId }),
+    }),
+  folders: () => request<FolderInfo[]>("/api/folders"),
+  createFolder: (name: string) => request<FolderInfo>("/api/folders", { method: "POST", body: JSON.stringify({ name }) }),
+  renameFolder: (id: string, name: string) =>
+    request<{ id: string; name: string }>(`/api/folders/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
+  deleteFolder: (id: string) => request<{ ok: boolean }>(`/api/folders/${encodeURIComponent(id)}`, { method: "DELETE" }),
   skills: () => request<SkillInfo[]>("/api/skills"),
   forgetSkill: (id: string) => request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" }),
   mcp: () => request<McpServer[]>("/api/mcp"),

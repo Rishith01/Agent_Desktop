@@ -1,6 +1,7 @@
 import {
   STEER_MARKER,
   type AgentEvent,
+  type MicState,
   type Mode,
   type ServerMessage,
   type Snapshot,
@@ -41,14 +42,32 @@ export interface ThoughtState {
 
 export type Tone = "info" | "warn" | "error";
 
-export type ChatItem =
+export type ChatItem = (
   | { kind: "user"; id: string; text: string }
   | { kind: "assistant"; id: string; text: string }
   | { kind: "thought"; id: string; streamId: string }
   | { kind: "action"; id: string; callId: string }
-  | { kind: "notice"; id: string; tone: Tone; text: string };
+  | { kind: "notice"; id: string; tone: Tone; text: string }
+  | { kind: "plan"; id: string; plan: PlanInfo }
+) & { seg?: number };
+
+export interface PlanInfo {
+  stage: "plan" | "critic" | "repair" | "explore";
+  understanding: string;
+  note: string;
+  steps: Array<{ tool: string; instruction: string; expect: string }>;
+}
 
 export type Connection = "connecting" | "open" | "closed";
+
+export const MIC_BARS = 32;
+
+export interface MicInfo {
+  state: MicState;
+  levels: number[];
+  error: string | null;
+  transcript: { text: string; seq: number } | null;
+}
 
 export interface AgentState {
   connection: Connection;
@@ -59,12 +78,16 @@ export interface AgentState {
   usage: { tokens: number; costUsd: number };
   voiceState: string | null;
   runsVersion: number;
+  segment: number;
+  runSegments: Record<string, number>;
+  mic: MicInfo;
 }
 
 export type Action =
   | { type: "connection"; connection: Connection }
   | { type: "server"; message: ServerMessage; now?: number }
   | { type: "local_notice"; tone: Tone; text: string }
+  | { type: "forget_run"; runId: string }
   | { type: "clear" };
 
 export const initialState: AgentState = {
@@ -76,6 +99,9 @@ export const initialState: AgentState = {
   usage: { tokens: 0, costUsd: 0 },
   voiceState: null,
   runsVersion: 0,
+  segment: 0,
+  runSegments: {},
+  mic: { state: "idle", levels: Array(MIC_BARS).fill(0), error: null, transcript: null },
 };
 
 let counter = 0;
@@ -105,7 +131,7 @@ function upsertCard(
 ): AgentState {
   const existing = state.cards[call.id];
   const card = { ...(existing ?? newCard(call)), ...patch };
-  const items = existing ? state.items : [...state.items, { kind: "action" as const, id: nextId(), callId: call.id }];
+  const items = existing ? state.items : [...state.items, { kind: "action" as const, id: nextId(), callId: call.id, seg: state.segment || undefined }];
   return { ...state, items, cards: { ...state.cards, [call.id]: card } };
 }
 
@@ -115,7 +141,7 @@ function patchCard(state: AgentState, callId: string | null | undefined, patch: 
 }
 
 function notice(state: AgentState, tone: Tone, text: string): AgentState {
-  return { ...state, items: [...state.items, { kind: "notice", id: nextId(), tone, text }] };
+  return { ...state, items: [...state.items, { kind: "notice", id: nextId(), tone, text, seg: state.segment || undefined }] };
 }
 
 function endThoughts(thoughts: Record<string, ThoughtState>): Record<string, ThoughtState> {
@@ -152,13 +178,15 @@ function withSnapshot(state: AgentState, snapshot: Snapshot, now: number): Agent
 export function applyEvent(state: AgentState, event: AgentEvent, now = Date.now()): AgentState {
   const p = event.payload ?? {};
   switch (event.type) {
-    case "user_input":
-      return { ...state, items: [...state.items, { kind: "user", id: nextId(), text: String(p.text ?? "") }] };
+    case "user_input": {
+      const segment = state.segment + 1;
+      return { ...state, segment, items: [...state.items, { kind: "user", id: nextId(), text: String(p.text ?? ""), seg: segment }] };
+    }
     case "assistant_message":
       return {
         ...state,
         thoughts: endThoughts(state.thoughts),
-        items: [...state.items, { kind: "assistant", id: nextId(), text: String(p.text ?? "") }],
+        items: [...state.items, { kind: "assistant", id: nextId(), text: String(p.text ?? ""), seg: state.segment || undefined }],
       };
     case "thought_chunk": {
       const id = String(p.stream_id);
@@ -166,7 +194,7 @@ export function applyEvent(state: AgentState, event: AgentEvent, now = Date.now(
       const thought: ThoughtState = existing
         ? { ...existing, text: existing.text + String(p.text ?? ""), live: true }
         : { streamId: id, text: String(p.text ?? ""), steers: 0, live: true };
-      const items = existing ? state.items : [...state.items, { kind: "thought" as const, id: nextId(), streamId: id }];
+      const items = existing ? state.items : [...state.items, { kind: "thought" as const, id: nextId(), streamId: id, seg: state.segment || undefined }];
       return { ...state, items, thoughts: { ...state.thoughts, [id]: thought } };
     }
     case "thought_steered": {
@@ -178,6 +206,15 @@ export function applyEvent(state: AgentState, event: AgentEvent, now = Date.now(
     }
     case "tool_call_requested":
       return upsertCard(state, p as ToolCall, {});
+    case "plan_updated": {
+      const plan: PlanInfo = {
+        stage: p.stage,
+        understanding: String(p.understanding ?? ""),
+        note: String(p.note ?? ""),
+        steps: Array.isArray(p.steps) ? p.steps : [],
+      };
+      return { ...state, items: [...state.items, { kind: "plan", id: nextId(), plan, seg: state.segment || undefined }] };
+    }
     case "permission_requested": {
       const call = p.call as ToolCall;
       return upsertCard(state, call, {
@@ -244,7 +281,13 @@ export function reducer(state: AgentState, action: Action): AgentState {
     case "local_notice":
       return notice(state, action.tone, action.text);
     case "clear":
-      return { ...state, items: [], cards: {}, thoughts: {} };
+      return { ...state, items: [], cards: {}, thoughts: {}, runSegments: {} };
+    case "forget_run": {
+      const seg = state.runSegments[action.runId];
+      if (seg === undefined) return state;
+      const { [action.runId]: _gone, ...runSegments } = state.runSegments;
+      return { ...state, runSegments, items: state.items.filter((i) => i.seg !== seg) };
+    }
     case "server": {
       const m = action.message;
       const now = action.now ?? Date.now();
@@ -255,8 +298,14 @@ export function reducer(state: AgentState, action: Action): AgentState {
         case "event":
           return applyEvent(state, m.event, now);
         case "run": {
-          const next = { ...state, runsVersion: state.runsVersion + 1, thoughts: endThoughts(state.thoughts) };
+          const next = {
+            ...state,
+            runsVersion: state.runsVersion + 1,
+            thoughts: endThoughts(state.thoughts),
+            runSegments: m.run_id && state.segment ? { ...state.runSegments, [m.run_id]: state.segment } : state.runSegments,
+          };
           if (m.status === "completed") return next;
+          if (m.status === "cancelled") return notice(next, "info", "Stopped.");
           if (m.status === "halted") return notice(next, "warn", "Stopped.");
           return notice(next, "error", `Run ${m.status}${m.error ? `: ${m.error}` : ""}`);
         }
@@ -267,6 +316,17 @@ export function reducer(state: AgentState, action: Action): AgentState {
           return state;
         case "error":
           return notice(state, "error", m.error);
+        case "mic": {
+          const levels = m.state === "recording" ? Array(MIC_BARS).fill(0) : state.mic.levels;
+          const mic = { ...state.mic, state: m.state, levels, error: m.state === "error" ? (m.error ?? "microphone error") : null };
+          return { ...state, mic };
+        }
+        case "mic_level":
+          return { ...state, mic: { ...state.mic, levels: [...state.mic.levels.slice(1), Math.max(0, Math.min(1, m.level))] } };
+        case "transcript": {
+          const seq = (state.mic.transcript?.seq ?? 0) + 1;
+          return { ...state, mic: { ...state.mic, transcript: { text: m.text, seq } } };
+        }
         default:
           return state;
       }

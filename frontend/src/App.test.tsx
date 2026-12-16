@@ -17,7 +17,7 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (url: string) => {
       const path = new URL(url).pathname;
-      const body = path === "/api/models" ? ROUTES : path === "/api/mcp" ? [{ namespace: "files", mounted: true, tools: [] }] : [];
+      const body = path === "/api/models" ? ROUTES : [];
       return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
     }),
   );
@@ -34,7 +34,9 @@ describe("App", () => {
       ws.receive({ type: "hello", client_id: "c", state: snapshot() });
     });
     expect(screen.getByTestId("connection")).toHaveTextContent("Ready");
-    await waitFor(() => expect(screen.getByRole("switch", { name: "files tools" })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("No chats yet.")).toBeInTheDocument());
+    expect(screen.queryByText(/saved skills/i)).toBeNull();
+    expect(screen.queryByText(/^tools$/i)).toBeNull();
 
     await userEvent.click(screen.getByRole("button", { name: "Mode: Auto" }));
     await userEvent.click(screen.getByRole("menuitemradio", { name: /Manual/ }));
@@ -89,6 +91,46 @@ describe("App", () => {
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("switch", { name: "BYOK Pro models" }));
     expect(MockSocket.last.sent.at(-1)).toEqual({ type: "model", route: null, pro: true });
+  });
+});
+
+describe("live view after deleting a chat", () => {
+  it("removes only that chat's messages", async () => {
+    render(<App socketFactory={mockFactory} />);
+    const ws = MockSocket.last;
+    act(() => {
+      ws.open();
+      ws.receive({ type: "hello", client_id: "c", state: snapshot() });
+      ws.emit(event("user_input", { text: "first task" }));
+      ws.emit(event("assistant_message", { text: "first answer" }));
+      ws.receive({ type: "run", run_id: "r1", status: "completed", text: "first answer" });
+      ws.emit(event("user_input", { text: "second task" }));
+      ws.emit(event("assistant_message", { text: "second answer" }));
+      ws.receive({ type: "run", run_id: "r2", status: "completed", text: "second answer" });
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        const body =
+          path === "/api/runs" && !init?.method
+            ? [
+                { id: "r2", goal: "second task", status: "completed", steps: 0, folder_id: null },
+                { id: "r1", goal: "first task", status: "completed", steps: 0, folder_id: null },
+              ]
+            : path === "/api/models"
+              ? ROUTES
+              : init?.method === "DELETE"
+                ? { ok: true }
+                : [];
+        return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      }),
+    );
+    act(() => ws.receive({ type: "run", status: "completed" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Delete first task" }));
+    expect(screen.queryByText("first answer")).toBeNull();
+    expect(screen.getByText("second answer")).toBeInTheDocument();
+    expect(screen.getAllByTestId("user-message")).toHaveLength(1);
   });
 });
 

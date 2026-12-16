@@ -76,6 +76,8 @@ export function SettingsVault({
   onPro,
   hudVisible,
   onHud,
+  voice,
+  onVoice,
 }: {
   open: boolean;
   onClose: () => void;
@@ -83,6 +85,8 @@ export function SettingsVault({
   onPro: (enabled: boolean) => void;
   hudVisible: boolean;
   onHud: (visible: boolean) => void;
+  voice: { enabled: boolean; available: boolean; error: string | null };
+  onVoice: (enabled: boolean) => void;
 }) {
   const [keys, setKeys] = useState<KeyInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -157,6 +161,24 @@ export function SettingsVault({
               className={`relative h-5 w-9 rounded-full border ${pro ? "border-brand/60 bg-brand/40" : "border-line bg-panel"}`}
             >
               <span className={`absolute top-0.5 h-3.5 w-3.5 rounded-full ${pro ? "left-4.5 bg-white" : "left-0.5 bg-faint"}`} />
+            </button>
+          </section>
+          <section className="flex items-center gap-3">
+            <div className="flex-1">
+              <h3 className="text-[13px] font-medium text-ink">Hands-free voice</h3>
+              <p className="text-[12px] text-muted">Say "Hey Jarvis" and talk to the agent; it answers out loud.</p>
+              {voice.error && <p className="mt-1 text-[12px] text-danger">{voice.error}</p>}
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={voice.enabled}
+              aria-label="Hands-free voice"
+              disabled={!voice.available}
+              onClick={() => onVoice(!voice.enabled)}
+              className={`relative h-5 w-9 rounded-full border disabled:opacity-40 ${voice.enabled ? "border-autonomous/60 bg-autonomous/40" : "border-line bg-panel"}`}
+            >
+              <span className={`absolute top-0.5 h-3.5 w-3.5 rounded-full ${voice.enabled ? "left-4.5 bg-white" : "left-0.5 bg-faint"}`} />
             </button>
           </section>
           {isTauri() && (

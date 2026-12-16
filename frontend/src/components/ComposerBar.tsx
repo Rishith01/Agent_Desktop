@@ -1,7 +1,8 @@
-import { ArrowUp, Mic, MicOff, Square } from "lucide-react";
+import { ArrowUp, Loader2, Mic, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ModelRoute } from "../lib/api";
 import { MODES, type Mode } from "../lib/protocol";
+import type { MicInfo } from "../lib/store";
 import { MODE_STYLE, formatTokens } from "./ui";
 
 export interface ComposerProps {
@@ -12,14 +13,14 @@ export interface ComposerProps {
   routes: ModelRoute[];
   model: string | null;
   pro: boolean;
-  voice: { enabled: boolean; available: boolean; error: string | null };
-  voiceState: string | null;
+  mic: MicInfo;
+  micAvailable: boolean;
   tokens: number;
   costUsd: number;
   onSend: (text: string) => boolean;
   onMode: (mode: Mode) => void;
   onModel: (route: string | null) => void;
-  onVoice: (enabled: boolean) => void;
+  onRecord: (action: "start" | "stop" | "cancel") => void;
   onStop: () => void;
   onResume: () => void;
 }
@@ -79,10 +80,32 @@ export function ModePill({ mode, onMode }: { mode: Mode; onMode: (m: Mode) => vo
   );
 }
 
+export function MicWave({ levels }: { levels: number[] }) {
+  return (
+    <div data-testid="mic-wave" aria-hidden className="flex h-7 flex-1 items-center gap-[3px] overflow-hidden px-1">
+      {levels.map((level, i) => (
+        <span
+          key={i}
+          className="w-[4px] shrink-0 rounded-full bg-autonomous transition-[height] duration-75"
+          style={{ height: `${Math.max(4, Math.round(4 + level * 24))}px`, opacity: 0.45 + level * 0.55 }}
+        />
+      ))}
+    </div>
+  );
+}
+
 export function ComposerBar(props: ComposerProps) {
   const [text, setText] = useState("");
   const area = useRef<HTMLTextAreaElement>(null);
-  const { busy, halted, connected, voice } = props;
+  const { busy, halted, connected, mic } = props;
+  const transcript = mic.transcript;
+
+  useEffect(() => {
+    const heard = transcript?.text.trim();
+    if (!heard) return;
+    setText((current) => (current.trim() ? `${current.trimEnd()} ${heard}` : heard));
+    area.current?.focus();
+  }, [transcript]);
 
   useEffect(() => {
     const el = area.current;
@@ -97,7 +120,8 @@ export function ComposerBar(props: ComposerProps) {
     if (props.onSend(value)) setText("");
   };
 
-  const voiceTitle = voice.error ? `Voice: ${voice.error}` : voice.enabled ? `Voice on${props.voiceState ? ` (${props.voiceState})` : ""}` : "Voice off";
+  const recording = mic.state === "recording";
+  const transcribing = mic.state === "transcribing";
 
   return (
     <div className="border-t border-line/60 bg-canvas px-6 pb-4 pt-3">
@@ -141,27 +165,49 @@ export function ComposerBar(props: ComposerProps) {
                 </option>
               ))}
             </select>
-            <button
-              type="button"
-              aria-label={voice.enabled ? "Turn voice off" : "Turn voice on"}
-              aria-pressed={voice.enabled}
-              title={voiceTitle}
-              disabled={!voice.available || !connected}
-              onClick={() => props.onVoice(!voice.enabled)}
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-full border disabled:opacity-40 ${
-                voice.enabled
-                  ? "border-autonomous/50 bg-autonomous/15 text-autonomous"
-                  : voice.error
-                    ? "border-danger/40 text-danger"
-                    : "border-line text-muted hover:text-ink"
-              }`}
-            >
-              {voice.enabled ? <Mic size={14} /> : <MicOff size={14} />}
-            </button>
+            {recording ? (
+              <>
+                <MicWave levels={mic.levels} />
+                <button
+                  type="button"
+                  aria-label="Cancel recording"
+                  title="Discard"
+                  onClick={() => props.onRecord("cancel")}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-full text-muted hover:text-ink"
+                >
+                  <X size={14} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Stop recording"
+                  title="Stop and transcribe"
+                  onClick={() => props.onRecord("stop")}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-autonomous text-canvas hover:brightness-110"
+                >
+                  <Square size={11} fill="currentColor" />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  aria-label="Dictate"
+                  title={mic.error ? `Microphone: ${mic.error}` : "Click, speak, click again to put the text here"}
+                  disabled={!props.micAvailable || !connected || transcribing}
+                  onClick={() => props.onRecord("start")}
+                  className={`inline-flex h-7 w-7 items-center justify-center rounded-full border disabled:opacity-40 ${
+                    mic.error ? "border-danger/40 text-danger" : "border-line text-muted hover:text-ink"
+                  }`}
+                >
+                  {transcribing ? <Loader2 size={14} className="animate-spin" /> : <Mic size={14} />}
+                </button>
+                {transcribing && <span className="text-[11px] text-muted">Transcribing…</span>}
+              </>
+            )}
             <span
               data-testid="token-meter"
               title="Tokens and cost this session"
-              className="ml-auto font-mono text-[11px] text-faint"
+              className={`font-mono text-[11px] text-faint ${recording ? "" : "ml-auto"}`}
             >
               {formatTokens(props.tokens)} tok · ${props.costUsd.toFixed(4)}
             </span>

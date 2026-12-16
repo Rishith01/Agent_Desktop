@@ -23,8 +23,11 @@ export interface AgentControls {
   setMode: (mode: Mode) => boolean;
   setModel: (route: string | null, pro?: boolean) => boolean;
   setVoice: (enabled: boolean) => boolean;
+  record: (action: "start" | "stop" | "cancel") => boolean;
   halt: () => boolean;
   resume: () => boolean;
+  forgetRun: (runId: string) => void;
+  clearView: () => void;
 }
 
 export interface UseAgentSocketOptions {
@@ -112,8 +115,11 @@ export function useAgentSocket(options: UseAgentSocketOptions = {}): [AgentState
       setMode: (mode) => send({ type: "mode", mode }),
       setModel: (route, pro) => send(pro === undefined ? { type: "model", route } : { type: "model", route, pro }),
       setVoice: (enabled) => send({ type: "voice", enabled }),
+      record: (action) => send({ type: "record", action }),
       halt: () => send({ type: "halt" }),
       resume: () => send({ type: "resume" }),
+      forgetRun: (runId) => dispatch({ type: "forget_run", runId }),
+      clearView: () => dispatch({ type: "clear" }),
     }),
     [send],
   );
