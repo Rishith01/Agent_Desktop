@@ -145,6 +145,7 @@ async def open_runtime(
             skills=skills,
             bus=bus,
             compactor=compactor,
+            strategy=settings.reasoning,
         )
         yield Runtime(
             settings=settings,

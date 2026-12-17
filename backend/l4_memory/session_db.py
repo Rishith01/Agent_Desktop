@@ -47,6 +47,14 @@ class Run:
     context: list[dict[str, Any]]
     result_text: str | None
     error: str | None
+    folder_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Folder:
+    id: str
+    name: str
+    created_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +117,47 @@ class SessionDB:
                 (status, limit),
             )
         return [_run(r) for r in rows]
+
+    async def delete_run(self, run_id: str) -> bool:
+        async with self.db.write() as conn:
+            cursor = await conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+            return cursor.rowcount > 0
+
+    async def set_run_folder(self, run_id: str, folder_id: str | None) -> bool:
+        async with self.db.write() as conn:
+            cursor = await conn.execute(
+                "UPDATE runs SET folder_id = ? WHERE id = ?", (folder_id, run_id)
+            )
+            return cursor.rowcount > 0
+
+    async def list_folders(self) -> list[Folder]:
+        rows = await self.db.fetchall("SELECT * FROM folders ORDER BY created_at")
+        return [Folder(id=r["id"], name=r["name"], created_at=r["created_at"]) for r in rows]
+
+    async def get_folder(self, folder_id: str) -> Folder | None:
+        row = await self.db.fetchone("SELECT * FROM folders WHERE id = ?", (folder_id,))
+        return Folder(id=row["id"], name=row["name"], created_at=row["created_at"]) if row else None
+
+    async def create_folder(self, name: str) -> Folder:
+        folder = Folder(id=new_id(), name=name, created_at=utc_now().isoformat())
+        async with self.db.write() as conn:
+            await conn.execute(
+                "INSERT INTO folders (id, name, created_at) VALUES (?, ?, ?)",
+                (folder.id, folder.name, folder.created_at),
+            )
+        return folder
+
+    async def rename_folder(self, folder_id: str, name: str) -> bool:
+        async with self.db.write() as conn:
+            cursor = await conn.execute(
+                "UPDATE folders SET name = ? WHERE id = ?", (name, folder_id)
+            )
+            return cursor.rowcount > 0
+
+    async def delete_folder(self, folder_id: str) -> bool:
+        async with self.db.write() as conn:
+            cursor = await conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+            return cursor.rowcount > 0
 
     async def interrupted_runs(self) -> list[Run]:
         return await self.list_runs(status="running")
@@ -256,6 +305,7 @@ def _run(row: Any) -> Run:
         context=json.loads(row["context_json"]),
         result_text=row["result_text"],
         error=row["error"],
+        folder_id=row["folder_id"],
     )
 
 

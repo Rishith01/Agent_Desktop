@@ -221,6 +221,7 @@ def cli_env(tmp_path, monkeypatch):
     monkeypatch.setenv("OMNIDESK_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("OMNIDESK_EMBEDDER", "hash")
     monkeypatch.setenv("OMNIDESK_DEFAULT_MODE", "auto")
+    monkeypatch.setenv("OMNIDESK_REASONING", "step")
     return tmp_path
 
 

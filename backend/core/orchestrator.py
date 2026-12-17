@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from backend.core.schemas import AgentEvent, EventType, Layer, RiskTier, ToolResult, new_id
 from backend.core.state import HaltedError
+from backend.l3_reasoning import reasoning as R
 from backend.l3_reasoning.gateway import GatewayError
 from backend.l3_reasoning.usage_tracker import BudgetExceededError
 
@@ -41,6 +42,8 @@ NOT_RUN_NOTE = "not executed: the agent stopped before running this tool. Call i
 MAX_TOOL_TEXT = 20_000
 
 RunStatus = Literal["completed", "failed", "halted"]
+Strategy = Literal["pipeline", "step"]
+MAX_REPAIRS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +68,7 @@ class _Ctx:
     planner_calls: int = 0
     plan_source: str = "planner"
     learnable: bool = True
+    records: list[R.StepRecord] = field(default_factory=list)
 
 
 class Orchestrator:
@@ -82,11 +86,13 @@ class Orchestrator:
         max_steps: int = 30,
         learn_skills: bool = True,
         system_prompt: str = SYSTEM_PROMPT,
+        strategy: Strategy = "step",
     ) -> None:
         self.gateway = gateway
         self.manager = manager
         self.sessions = sessions
         self.state = state
+        self._stop_reason: str | None = None
         self.skills = skills
         self.bus = bus
         self.compactor = compactor
@@ -94,6 +100,7 @@ class Orchestrator:
         self.max_steps = max_steps
         self.learn_skills = learn_skills
         self.system_prompt = system_prompt
+        self.strategy = strategy
 
     async def run(self, goal: str, *, session_id: str | None = None) -> RunResult:
         goal = goal.strip()
@@ -134,18 +141,25 @@ class Orchestrator:
         logger.info("resuming run %s at step %d", run_id, next_step)
         return await self._drive(ctx, allow_skill=False)
 
+    def request_stop(self, reason: str) -> None:
+        self._stop_reason = reason
+
     async def _drive(self, ctx: _Ctx, *, allow_skill: bool) -> RunResult:
         try:
             if allow_skill and self.skills is not None:
                 finished = await self._replay_skill(ctx)
                 if finished is not None:
                     return finished
+            if self.strategy == "pipeline" and ctx.plan_source == "planner" and ctx.step == 1:
+                return await self._pipeline(ctx)
             return await self._plan(ctx)
         except HaltedError as exc:
             return await self._finish(ctx, "halted", "", str(exc))
         except asyncio.CancelledError:
-            if self.state.halted:
-                await asyncio.shield(self._finish(ctx, "halted", "", "emergency halt"))
+            reason = "emergency halt" if self.state.halted else self._stop_reason
+            self._stop_reason = None
+            if reason:
+                await asyncio.shield(self._finish(ctx, "halted", "", reason))
             raise
         except (GatewayError, BudgetExceededError) as exc:
             return await self._finish(ctx, "failed", "", str(exc))
@@ -219,6 +233,271 @@ class Orchestrator:
                 if result_obj.error == "halted":
                     self.state.check_halt()
             ctx.messages.extend(images)
+
+    def _role(self, *names: str) -> str:
+        has_role = getattr(self.gateway, "has_role", None)
+        for name in names:
+            if has_role is None or has_role(name):
+                return name
+        return self.role
+
+    def _fill(self, template: str, catalog: str) -> str:
+        return template.format(
+            workspace=self.state.workspace_root, mode=self.state.mode.value, catalog=catalog
+        )
+
+    async def _ask(
+        self, ctx: _Ctx, role: str, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> Any:
+        self.state.check_halt()
+        result = await self.gateway.complete(role, messages, session_id=ctx.session_id, **kwargs)
+        ctx.planner_calls += 1
+        return result
+
+    async def _publish_plan(self, ctx: _Ctx, stage: str, plan: R.Plan, note: str = "") -> None:
+        await self._publish(
+            EventType.PLAN_UPDATED,
+            ctx.session_id,
+            ctx.run_id,
+            {
+                "stage": stage,
+                "understanding": plan.understanding,
+                "note": note,
+                "steps": [
+                    {"tool": st.tool, "instruction": st.instruction, "expect": st.expect}
+                    for st in plan.steps
+                ],
+            },
+        )
+
+    async def _pipeline(self, ctx: _Ctx) -> RunResult:
+        tools = await self.manager.tools()
+        catalog = R.catalog_text(tools)
+        known = {t.name for t in tools}
+        tiers = {t.name: int(t.risk_tier) for t in tools}
+        schemas = {t.name: t.as_openai_tool() for t in tools}
+
+        try:
+            plan = await self._make_plan(ctx, catalog, known)
+        except R.PlanParseError as exc:
+            logger.info("planner output unusable (%s); working step by step", exc)
+            return await self._plan(ctx)
+        if plan.mode == "answer":
+            ctx.messages.append({"role": "assistant", "content": plan.answer})
+            return await self._finish(ctx, "completed", plan.answer)
+        if plan.mode == "explore":
+            await self._publish_plan(ctx, "explore", plan, "Working step by step.")
+            if plan.understanding:
+                ctx.messages.append(
+                    {"role": "user", "content": f"Planner notes: {plan.understanding}"}
+                )
+            return await self._plan(ctx)
+        await self._publish_plan(ctx, "plan", plan)
+
+        if any(tiers.get(st.tool, 2) >= RiskTier.SENSITIVE for st in plan.steps):
+            reviewed = await self._critique(ctx, plan, catalog, known)
+            if reviewed is None:
+                return await self._finish(
+                    ctx, "failed", "", "the safety review rejected the plan; nothing risky was run"
+                )
+            plan = reviewed
+
+        repairs = 0
+        index = 0
+        while index < len(plan.steps):
+            self.state.check_halt()
+            if ctx.step > self.max_steps:
+                return await self._finish(ctx, "failed", "", f"step limit {self.max_steps} reached")
+            step = plan.steps[index]
+            failure, result = await self._run_step(ctx, step, schemas)
+            if failure is None:
+                index += 1
+                continue
+            if result is not None and R.is_user_stop(result):
+                if result.error == "halted":
+                    self.state.check_halt()
+                break
+            if repairs >= MAX_REPAIRS:
+                return await self._finish(
+                    ctx,
+                    "failed",
+                    "",
+                    f"stopped after {MAX_REPAIRS} failed fixes: step {step.tool} - {failure}",
+                )
+            repairs += 1
+            repaired = await self._replan(ctx, plan, step, failure, catalog, known, repairs)
+            if repaired.mode != "plan":
+                text = repaired.answer or f"I could not finish: {failure}."
+                ctx.messages.append({"role": "assistant", "content": text})
+                return await self._finish(ctx, "failed", text, failure)
+            plan = R.Plan(
+                mode="plan",
+                understanding=plan.understanding,
+                steps=plan.steps[:index] + repaired.steps,
+            )
+            await self._publish_plan(ctx, "repair", repaired, failure)
+
+        text = await self._answer(ctx)
+        ctx.messages.append({"role": "assistant", "content": text})
+        if self.learn_skills and ctx.learnable and all(r.ok for r in ctx.records):
+            await self._learn(ctx)
+        return await self._finish(ctx, "completed", text)
+
+    async def _make_plan(self, ctx: _Ctx, catalog: str, known: set[str]) -> R.Plan:
+        messages = [
+            {"role": "system", "content": self._fill(R.PLANNER_SYSTEM, catalog)},
+            {"role": "user", "content": ctx.goal},
+        ]
+        result = await self._ask(
+            ctx,
+            self.role,
+            messages,
+            tools=[R.SUBMIT_PLAN],
+            tool_choice=R.forced(R.SUBMIT_PLAN),
+        )
+        return R.parse_plan(result, known)
+
+    async def _critique(
+        self, ctx: _Ctx, plan: R.Plan, catalog: str, known: set[str]
+    ) -> R.Plan | None:
+        messages = [
+            {"role": "system", "content": self._fill(R.CRITIC_SYSTEM, catalog)},
+            {
+                "role": "user",
+                "content": f"User request: {ctx.goal}\n\nPlan:\n{R.plan_text(plan.steps)}",
+            },
+        ]
+        try:
+            review = R.parse_review(
+                await self._ask(
+                    ctx,
+                    self._role("critic", self.role),
+                    messages,
+                    tools=[R.SUBMIT_REVIEW],
+                    tool_choice=R.forced(R.SUBMIT_REVIEW),
+                ),
+                known,
+            )
+        except R.PlanParseError as exc:
+            logger.info("critic output unusable (%s); keeping the plan", exc)
+            return plan
+        if review.approve:
+            return plan
+        if not review.revised:
+            return None
+        revised = R.Plan(mode="plan", understanding=plan.understanding, steps=review.revised)
+        await self._publish_plan(ctx, "critic", revised, "; ".join(review.problems))
+        return revised
+
+    async def _replan(
+        self,
+        ctx: _Ctx,
+        plan: R.Plan,
+        failed: R.PlanStep,
+        failure: str,
+        catalog: str,
+        known: set[str],
+        attempt: int,
+    ) -> R.Plan:
+        history = "\n".join(r.line() for r in ctx.records) or "(nothing has run yet)"
+        messages = [
+            {"role": "system", "content": self._fill(R.REPAIR_SYSTEM, catalog)},
+            {
+                "role": "user",
+                "content": (
+                    f"Goal: {ctx.goal}\n\nOriginal plan:\n{R.plan_text(plan.steps)}\n\n"
+                    f"What happened:\n{history}\n\nThe step {failed.describe()} failed: "
+                    f"{failure}. Expected: {failed.expect or 'success'}."
+                ),
+            },
+        ]
+        role = self.role if attempt == 1 else self._role("critic", self.role)
+        try:
+            return R.parse_plan(
+                await self._ask(
+                    ctx, role, messages, tools=[R.SUBMIT_PLAN], tool_choice=R.forced(R.SUBMIT_PLAN)
+                ),
+                known,
+            )
+        except R.PlanParseError as exc:
+            return R.Plan(mode="answer", answer=f"I could not fix the plan ({exc}).")
+
+    async def _run_step(
+        self, ctx: _Ctx, step: R.PlanStep, schemas: dict[str, dict[str, Any]]
+    ) -> tuple[str | None, ToolResult | None]:
+        arguments = step.args
+        if arguments is None:
+            arguments = await self._decide_arguments(ctx, step, schemas[step.tool])
+            if arguments is None:
+                return f"could not decide the inputs for {step.tool}", None
+        call_id = new_id()
+        ctx.messages.append(_assistant_calls(step.instruction, [(call_id, step.tool, arguments)]))
+        images: list[dict[str, Any]] = []
+        result = await self._execute(ctx, call_id, step.tool, arguments, images)
+        ctx.messages.extend(images)
+        failure = R.check_step(step, result)
+        ctx.records.append(
+            R.StepRecord(
+                number=len(ctx.records) + 1,
+                tool=step.tool,
+                arguments=arguments,
+                ok=failure is None,
+                summary=R.summarize_output(result)
+                if failure is None
+                else f"{failure} ({R.summarize_output(result)})",
+            )
+        )
+        return failure, result
+
+    async def _decide_arguments(
+        self, ctx: _Ctx, step: R.PlanStep, schema: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        history = "\n".join(r.line() for r in ctx.records) or "(no earlier steps)"
+        content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (f"Goal: {ctx.goal}\nEarlier steps:\n{history}\n\nNow: {step.instruction}"),
+            }
+        ]
+        screenshot = next(
+            (m for m in reversed(ctx.messages) if isinstance(m.get("content"), list)), None
+        )
+        role = self._role("router", self.role)
+        if screenshot is not None:
+            content.extend(c for c in screenshot["content"] if c.get("type") == "image_url")
+            role = self.role
+        messages = [
+            {"role": "system", "content": self._fill(R.STEP_SYSTEM, "")},
+            {"role": "user", "content": content},
+        ]
+        result = await self._ask(ctx, role, messages, tools=[schema], tool_choice=R.forced(schema))
+        for call in result.tool_calls or []:
+            if call.get("name") == step.tool:
+                arguments, error = _parse_arguments(call.get("arguments"))
+                return None if error else arguments
+        return None
+
+    async def _answer(self, ctx: _Ctx) -> str:
+        if not ctx.records:
+            return "Nothing needed to be done."
+        evidence = "\n".join(r.line() for r in ctx.records)
+        messages = [
+            {"role": "system", "content": R.ANSWER_SYSTEM},
+            {"role": "user", "content": f"User request: {ctx.goal}\n\nStep results:\n{evidence}"},
+        ]
+        role = self._role("router", self.role)
+        text = ((await self._ask(ctx, role, messages)).text or "").strip()
+        bad = R.invalid_citations(text, ctx.records)
+        if bad:
+            messages += [
+                {"role": "assistant", "content": text},
+                {
+                    "role": "user",
+                    "content": f"{', '.join(bad)} do not exist. Only cite the step results listed.",
+                },
+            ]
+            text = ((await self._ask(ctx, role, messages)).text or "").strip() or text
+        return R.render_citations(text, ctx.records) or "Done."
 
     async def _execute(
         self,

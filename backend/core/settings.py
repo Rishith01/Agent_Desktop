@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     remote_ws_port: int = Field(default=8766, ge=1, le=65535)
     remote_voice_replies: bool = True
     remote_screenshot_proofs: bool = True
+    reasoning: Literal["pipeline", "step"] = "pipeline"
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8765, ge=1, le=65535)
 

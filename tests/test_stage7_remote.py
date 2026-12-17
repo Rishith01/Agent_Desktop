@@ -638,6 +638,7 @@ async def test_remote_cli_end_to_end_over_websocket(tmp_path, monkeypatch) -> No
         remote_ws_port=port,
         remote_voice_replies=False,
         remote_screenshot_proofs=False,
+        reasoning="step",
     )
     planner = ScriptedPlanner(
         call("files_write", path="note.txt", content="hi"),

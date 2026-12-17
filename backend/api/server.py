@@ -27,6 +27,7 @@ DEFAULT_ORIGINS = (
     "http://127.0.0.1:1420",
 )
 KEY_PROVIDERS = ("gemini", "groq", "openrouter", "anthropic", "openai")
+API_VERSION = 2
 PLANNER = "planner"
 
 ScreenFn = Callable[[], Awaitable[bytes]]
@@ -47,6 +48,14 @@ class ToggleBody(BaseModel):
     enabled: bool
 
 
+class FolderBody(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class RunPatch(BaseModel):
+    folder_id: str | None
+
+
 class AgentServer:
     def __init__(
         self,
@@ -55,11 +64,14 @@ class AgentServer:
         origins: Iterable[str] = DEFAULT_ORIGINS,
         voice_factory: VoiceFactory | None = None,
         screen: ScreenFn | None = None,
+        dictation: Any = None,
     ) -> None:
         self.rt = rt
         self.origins = frozenset(origins)
         self.voice_factory = voice_factory
         self.screen = screen
+        self.dictation = dictation
+        self._dictation_owner: str | None = None
         self.clients: dict[str, WebSocket] = {}
         self.goal = ""
         self.last_run: dict[str, Any] | None = None
@@ -86,6 +98,8 @@ class AgentServer:
             self.rt.bus.unsubscribe(self._sub)
             self._sub = None
         await self.set_voice(False)
+        if self.dictation is not None:
+            await self.dictation.close()
         if self._run is not None and not self._run.done():
             self._run.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -107,6 +121,8 @@ class AgentServer:
         info = state.halt_info
         totals = await self.rt.tracker.totals(session_id=state.session_id)
         return {
+            "api_version": API_VERSION,
+            "mic_available": self.dictation is not None,
             "mode": state.mode.value,
             "halted": state.halted,
             "halt_reason": info.reason if info else None,
@@ -172,9 +188,10 @@ class AgentServer:
     async def _execute(self, text: str) -> None:
         try:
             result = await self.rt.orchestrator.run(text)
+            halted = self.rt.state.halted and result.status != "completed"
             self.last_run = {
                 "run_id": result.run_id,
-                "status": result.status,
+                "status": "halted" if halted else result.status,
                 "text": result.text,
                 "error": result.error,
                 "steps": result.steps,
@@ -309,6 +326,8 @@ class AgentServer:
                 await self.resume()
             elif kind == "voice":
                 await self.set_voice(bool(data.get("enabled")))
+            elif kind == "record":
+                await self._record(client_id, str(data.get("action", "")))
             elif kind == "ping":
                 await self._send(client_id, {"type": "pong"})
             else:
@@ -319,12 +338,33 @@ class AgentServer:
             logger.exception("UI message %r failed", kind)
             await self._send(client_id, {"type": "error", "error": type(exc).__name__})
 
+    async def _record(self, client_id: str, action: str) -> None:
+        if self.dictation is None:
+            await self._send(
+                client_id, {"type": "mic", "state": "error", "error": "microphone is not available"}
+            )
+            return
+        if action == "start":
+            self._dictation_owner = client_id
+
+            async def send(payload: dict[str, Any]) -> None:
+                if self._dictation_owner is not None:
+                    await self._send(self._dictation_owner, payload)
+
+            await self.dictation.start(send)
+        elif action == "stop":
+            await self.dictation.stop()
+        elif action == "cancel":
+            await self.dictation.cancel()
+        else:
+            raise ValueError(f"unknown record action {action!r}")
+
     def _build_app(self) -> FastAPI:
         app = FastAPI(title="OmniDesk", docs_url=None, redoc_url=None, openapi_url=None)
         app.add_middleware(
             CORSMiddleware,
             allow_origins=sorted(self.origins),
-            allow_methods=["GET", "POST", "PUT", "DELETE"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
             allow_headers=["content-type"],
         )
 
@@ -368,9 +408,15 @@ class AgentServer:
 
         @app.get("/api/runs")
         async def runs(limit: int = 30) -> list[dict[str, Any]]:
-            items = await self.rt.sessions.list_runs(limit=max(1, min(limit, 200)))
+            items = await self.rt.sessions.list_runs(limit=max(1, min(limit, 500)))
             return [
-                {"id": r.id, "goal": r.goal, "status": r.status, "steps": r.last_step}
+                {
+                    "id": r.id,
+                    "goal": r.goal,
+                    "status": r.status,
+                    "steps": r.last_step,
+                    "folder_id": r.folder_id,
+                }
                 for r in items
             ]
 
@@ -397,6 +443,55 @@ class AgentServer:
                 "error": run.error,
                 "messages": messages,
             }
+
+        @app.delete("/api/runs/{run_id}")
+        async def delete_run(run_id: str) -> dict[str, Any]:
+            run = await self.rt.sessions.get_run(run_id)
+            if run is None:
+                raise HTTPException(404, "no such run")
+            if run.status == "running" and self.busy:
+                raise HTTPException(409, "this task is still running; stop it first")
+            await self.rt.sessions.delete_run(run_id)
+            return {"ok": True}
+
+        @app.patch("/api/runs/{run_id}")
+        async def move_run(run_id: str, body: RunPatch) -> dict[str, Any]:
+            sessions = self.rt.sessions
+            if body.folder_id is not None and await sessions.get_folder(body.folder_id) is None:
+                raise HTTPException(404, "no such folder")
+            if not await sessions.set_run_folder(run_id, body.folder_id):
+                raise HTTPException(404, "no such run")
+            return {"id": run_id, "folder_id": body.folder_id}
+
+        @app.get("/api/folders")
+        async def folders() -> list[dict[str, Any]]:
+            return [
+                {"id": f.id, "name": f.name, "created_at": f.created_at}
+                for f in await self.rt.sessions.list_folders()
+            ]
+
+        @app.post("/api/folders")
+        async def create_folder(body: FolderBody) -> dict[str, Any]:
+            name = body.name.strip()
+            if not name:
+                raise HTTPException(400, "folder name is empty")
+            f = await self.rt.sessions.create_folder(name)
+            return {"id": f.id, "name": f.name, "created_at": f.created_at}
+
+        @app.patch("/api/folders/{folder_id}")
+        async def rename_folder(folder_id: str, body: FolderBody) -> dict[str, Any]:
+            name = body.name.strip()
+            if not name:
+                raise HTTPException(400, "folder name is empty")
+            if not await self.rt.sessions.rename_folder(folder_id, name):
+                raise HTTPException(404, "no such folder")
+            return {"id": folder_id, "name": name}
+
+        @app.delete("/api/folders/{folder_id}")
+        async def delete_folder(folder_id: str) -> dict[str, Any]:
+            if not await self.rt.sessions.delete_folder(folder_id):
+                raise HTTPException(404, "no such folder")
+            return {"ok": True}
 
         @app.get("/api/skills")
         async def skills() -> list[dict[str, Any]]:

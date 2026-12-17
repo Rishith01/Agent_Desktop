@@ -13,7 +13,8 @@
 - **Checks its work** — confirms each action really happened (**Verified ✓**).
 - **Steer its thinking** — click into the AI's live thoughts and correct it mid-way.
 - **Learns** — repeats a task it has done before without asking the AI again; resumes interrupted tasks.
-- **Dictation** — hold a hotkey, speak, and clean text is typed into any app.
+- **Dictation** — click the mic in the app (live waveform), speak, click again and the text lands in the message box; or hold a hotkey to type into any app.
+- **Chat folders** — group chats into folders by dragging them; delete chats with one click.
 
 ## How it works
 
@@ -85,6 +86,18 @@ sequenceDiagram
     App-->>You: Done, plus updated token and cost meter
 ```
 
+### How it thinks
+
+Instead of asking the AI before every single step, the agent thinks once and then works through a plan:
+
+1. **Plan** — one call to the strongest free model writes the whole plan, with the result each step should produce, and checks its own draft. Simple questions are answered right here.
+2. **Safety review** — only if the plan deletes something or runs a command, a second model reviews it and can correct it.
+3. **Run and check** — steps run one by one; each result is checked against what the plan expected, with no AI call. A small model is asked only when a step's details depend on an earlier result.
+4. **Repair** — if a result doesn't match, one call fixes the remaining steps (a stronger model on the second try). After two failed fixes it stops and tells you.
+5. **Answer** — a short reply that cites which step proves each claim.
+
+A typical task uses 2–3 AI calls instead of one per step. Tasks that need exploring (an unfamiliar website) fall back to the step-by-step mode; set `OMNIDESK_REASONING=step` in `.env` to always use it.
+
 ### Who needs your permission
 
 Each step has a **risk level**; the **mode** you pick in the app decides whether it asks you.
@@ -97,7 +110,7 @@ Each step has a **risk level**; the **mode** you pick in the app decides whether
 
 ### Which AI answers
 
-Models are listed in `config/models.toml` and tried in order until one answers.
+Models are listed in `config/models.toml` and tried in order until one answers. Providers retire models often — run `python -m backend.cli models` to see which ones work with your keys.
 
 ```mermaid
 flowchart TD
@@ -106,13 +119,14 @@ flowchart TD
     subgraph FREE["Free models — tried top to bottom"]
         direction TB
         G1["1. Gemini 3.8 Flash"] -- "no answer, error or no key" --> G2["2. Gemini 3.7 Flash"]
-        G2 -- "no answer, error or no key" --> GR["3. Groq Llama 3.3"]
-        GR -- "no answer, error or no key" --> OR["4. OpenRouter Llama"]
-        OR -- "no answer, error or no key" --> OL["5. Ollama — runs offline on your PC"]
+        G2 -- "no answer, error or no key" --> G3["3. Gemini 3.5 Flash"]
+        G3 -- "no answer, error or no key" --> GR["4. Groq GPT-OSS 120B"]
+        GR -- "no answer, error or no key" --> OR["5. OpenRouter free models"]
+        OR -- "no answer, error or no key" --> OL["6. Ollama — runs offline on your PC"]
     end
 
     FREE -- "the first one that answers" --> OK(["Answer is used"])
-    FREE -- "all five failed" --> P{"Paid models switched on<br/>in Settings → BYOK Pro?"}
+    FREE -- "all six failed" --> P{"Paid models switched on<br/>in Settings → BYOK Pro?"}
     P -- "Yes" --> PAID["Try Claude, Gemini Pro, GPT<br/>with your own paid keys"]
     P -- "No" --> E(["Error shown to you"])
     PAID -- "answers" --> OK
@@ -198,7 +212,7 @@ npm run tauri dev
 
 The app starts the backend itself. When the top-left shows **Ready**, type a task. To install it as a normal Start-menu app, run `npm run tauri build` once and use the installer in `frontend\src-tauri\target\release\bundle\nsis\`.
 
-**Terminal commands** (`python -m backend.cli …`): `run "task"`, `resume`, `voice`, `dictate`, `remote` (Telegram only), `key set|list|delete <provider>`, `skills`, `runs --all`.
+**Terminal commands** (`python -m backend.cli …`): `models` (check which AI models work), `run "task"`, `resume`, `voice`, `dictate`, `remote` (Telegram only), `key set|list|delete <provider>`, `skills`, `runs --all`.
 
 ## Your data
 
@@ -221,4 +235,5 @@ cd frontend && npm test && npm run e2e
 | App says **Backend offline** | Read `%TEMP%\omnidesk-backend.log`. |
 | **Invalid API Key** in the log | Fix it in `.env`; a key saved with `key set` overrides `.env` (`key delete <provider>`). |
 | Telegram bot ignores you | Add your user ID (shown in the log) to `OMNIDESK_TELEGRAM_ALLOWED_USERS`. |
+| Every model fails | Run `python -m backend.cli models` and fix or remove the failing entries in `config/models.toml`. |
 | `cargo` not recognised | Restart the terminal / VS Code after installing Rust. |

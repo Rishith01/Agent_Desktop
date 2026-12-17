@@ -145,6 +145,20 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "CREATE UNIQUE INDEX idx_skills_template ON skills(goal_template)",
         ),
     ),
+    (
+        4,
+        (
+            """
+            CREATE TABLE folders (
+                id             TEXT PRIMARY KEY,
+                name           TEXT NOT NULL,
+                created_at     TEXT NOT NULL
+            )
+            """,
+            "ALTER TABLE runs ADD COLUMN folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL",
+            "CREATE INDEX idx_runs_folder ON runs(folder_id)",
+        ),
+    ),
 )
 
 

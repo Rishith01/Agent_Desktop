@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import importlib
 import logging
+import re
 import time
 import tomllib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -212,6 +213,27 @@ def _status(exc: BaseException) -> int | None:
     return value if isinstance(value, int) else None
 
 
+_JSON_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_LITELLM_PREFIX = re.compile(r"^(?:litellm\.)?[A-Za-z_]+(?:Error|Exception)\s*[:-]\s*")
+
+
+def brief_error(route_name: str, exc: BaseException, status: int | None, limit: int = 160) -> str:
+    text = str(exc)
+    found = _JSON_MESSAGE.search(text)
+    if found:
+        text = found.group(1)
+    else:
+        text = text.split("Original exception")[0].strip().splitlines()[0] if text.strip() else ""
+        previous = None
+        while text != previous:
+            previous, text = text, _LITELLM_PREFIX.sub("", text).strip()
+    text = text.replace("\\n", " ").strip() or type(exc).__name__
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    code = f" ({status})" if status else ""
+    return f"{route_name} failed{code}: {text} Trying the next model."
+
+
 def _classify(exc: BaseException) -> Literal["failover", "broken", "fatal"]:
     if "ContextWindowExceeded" in type(exc).__name__:
         return "failover"
@@ -313,6 +335,9 @@ class ModelGateway:
 
     def routes(self, role: str) -> list[ModelRoute]:
         return list(self._role_routes(role))
+
+    def has_role(self, role: str) -> bool:
+        return bool(self._routes.get(role))
 
     def pinned(self, role: str) -> str | None:
         return self._pins.get(role)
@@ -681,6 +706,7 @@ class ThoughtStream:
         out_chars = 0
         stream: Any = None
         failure: AttemptFailure | None = None
+        brief = ""
         fatal: tuple[str, int | None, str] | None = None
         try:
             stream = await self._gw._completion(**kwargs)
@@ -721,6 +747,7 @@ class ThoughtStream:
             else:
                 self._gw._cooldown(route, kind, status)
                 failure = AttemptFailure(route.name, type(exc).__name__, status, message)
+                brief = self._gw.vault.redact(brief_error(route.name, exc, status))
         finally:
             await _aclose(stream)
             if reported is not None or out_chars:
@@ -737,7 +764,7 @@ class ThoughtStream:
                     session_id=self.session_id,
                     correlation_id=self.id,
                     payload=ErrorInfo(
-                        message=failure.message,
+                        message=brief or failure.message,
                         error_type=failure.error_type,
                         recoverable=True,
                     ),

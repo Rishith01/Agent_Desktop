@@ -75,6 +75,7 @@ async def agent_stack(
     mode: ExecutionMode = ExecutionMode.AUTONOMOUS,
     max_steps: int = 30,
     extra_servers: dict[str, Any] | None = None,
+    strategy: str = "step",
 ):
     ws = root / "ws"
     async with Database(root / "agent.db") as db, EventBus(db=db) as bus:
@@ -100,6 +101,7 @@ async def agent_stack(
                 skills=skills,
                 bus=bus,
                 max_steps=max_steps,
+                strategy=strategy,
             )
             yield SimpleNamespace(
                 db=db,

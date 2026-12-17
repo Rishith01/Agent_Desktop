@@ -236,6 +236,61 @@ async def cmd_voice(args: argparse.Namespace, settings: Settings, gateway: Any) 
     return 0
 
 
+async def cmd_models(args: argparse.Namespace, settings: Settings, completion: Any = None) -> int:
+    import time
+
+    from backend.l3_reasoning.gateway import brief_error, load_routes
+
+    routes = load_routes(settings.models_config)
+    roles = list(routes) if args.all else ["planner"]
+    vault = KeyVault()
+    if completion is None:
+        import litellm
+
+        completion = litellm.acompletion
+    seen: set[str] = set()
+    working = 0
+    for role in roles:
+        print(f"\n{role}:")
+        for route in routes.get(role, []):
+            label = f"  {route.name:<24}"
+            key = vault.get(route.provider) if route.needs_key else None
+            if route.needs_key and key is None:
+                print(f"{label} skipped - no {route.provider} key")
+                continue
+            if route.name in seen:
+                print(f"{label} (checked above)")
+                continue
+            seen.add(route.name)
+            options: dict[str, Any] = {
+                "model": route.model,
+                "messages": [{"role": "user", "content": "Reply with the word OK."}],
+                "timeout": min(route.timeout_s, args.timeout),
+                "max_tokens": 200,
+            }
+            if key is not None:
+                options["api_key"] = key.get_secret_value()
+            if route.api_base:
+                options["api_base"] = route.api_base
+            started = time.perf_counter()
+            try:
+                await asyncio.wait_for(completion(**options), args.timeout + 5)
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                reason = brief_error(route.name, exc, status).removesuffix(
+                    " Trying the next model."
+                )
+                print(f"{label} FAILED  {reason.split(': ', 1)[-1]}")
+                continue
+            working += 1
+            print(f"{label} ok      {time.perf_counter() - started:.1f} s")
+    if working == 0:
+        print("\nNo model answered. Check your keys in .env and your internet connection.")
+        return 1
+    print(f"\n{working} model(s) working.")
+    return 0
+
+
 async def cmd_serve(args: argparse.Namespace, settings: Settings, gateway: Any) -> int:
     import uvicorn
 
@@ -252,7 +307,12 @@ async def cmd_serve(args: argparse.Namespace, settings: Settings, gateway: Any) 
         hotkey=not args.no_hotkey,
         session_title="app",
     ) as rt:
-        server = AgentServer(rt, voice_factory=start_local_voice, screen=capture_screen)
+        server = AgentServer(
+            rt,
+            voice_factory=start_local_voice,
+            screen=capture_screen,
+            dictation=_app_dictation(settings),
+        )
         config = uvicorn.Config(
             server.app, host=settings.api_host, port=settings.api_port, log_level="warning"
         )
@@ -274,6 +334,19 @@ async def cmd_serve(args: argparse.Namespace, settings: Settings, gateway: Any) 
 
                         await close_stt(bridge.stt)
     return 0
+
+
+def _app_dictation(settings: Settings) -> Any:
+    from backend.api.dictation import MicDictation
+    from backend.l1_io.audio import MicrophoneSource
+    from backend.l1_io.voice_stack import build_stt, prepare_stt
+
+    async def stt() -> Any:
+        engine = await asyncio.to_thread(build_stt, settings, dictation=True)
+        await prepare_stt(engine)
+        return engine
+
+    return MicDictation(source_factory=MicrophoneSource, stt_factory=stt)
 
 
 async def _app_telegram(rt: Runtime, settings: Settings, server: Any) -> Any:
@@ -768,6 +841,9 @@ def build_parser() -> argparse.ArgumentParser:
     agent_flags(voice)
     dictate = sub.add_parser("dictate", help="push-to-talk dictation into any app (Windows)")
     dictate.add_argument("--hotkey", help="e.g. ctrl+alt+space (default from settings)")
+    models = sub.add_parser("models", help="check which AI models in config/models.toml answer")
+    models.add_argument("--all", action="store_true", help="check every role, not just the planner")
+    models.add_argument("--timeout", type=float, default=20.0, help="seconds to wait per model")
     serve = sub.add_parser("serve", help="run the backend for the desktop app")
     serve.add_argument(
         "--no-telegram", action="store_true", help="do not start the Telegram bot with the app"
@@ -814,6 +890,8 @@ async def _dispatch(args: argparse.Namespace, settings: Settings, gateway: Any) 
         return cmd_voice_setup(args, settings)
     if args.command == "voice-bench":
         return await cmd_voice_bench(args, settings)
+    if args.command == "models":
+        return await cmd_models(args, settings)
     if args.command == "serve":
         return await cmd_serve(args, settings, gateway)
     if args.command == "remote":

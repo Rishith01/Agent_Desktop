@@ -76,6 +76,7 @@ class EventType(StrEnum):
     VOICE_STATE = "voice_state"
     BARGE_IN = "barge_in"
     DICTATION = "dictation"
+    PLAN_UPDATED = "plan_updated"
 
 
 class ToolCall(StrictModel):
